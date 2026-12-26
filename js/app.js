@@ -401,11 +401,95 @@
   }
 
   /* ================= 播放引擎 ================= */
+  function mkPlayer() {
+    var a = new Audio();
+    try {
+      a.preload = "auto";
+      // 部分国产浏览器（荣耀/华为）需 playsinline 才允许非全屏/锁屏继续播放
+      a.setAttribute("playsinline", "");
+      a.setAttribute("webkit-playsinline", "");
+    } catch (e) { }
+    return a;
+  }
+
   var P = {
     units: [], list: [], i: 0, playing: false, dirty: true,
-    players: [new Audio(), new Audio()],
+    players: [mkPlayer(), mkPlayer()],
     pre: null, cur: 0, timer: null, busy: false, err: 0
   };
+
+  /* ---------- 息屏 / 后台播放（荣耀 MagicOS、华为 HarmonyOS 等） ----------
+     这些系统浏览器在屏幕熄灭后会冻结页面 JS 定时器：
+     原逻辑每条音频结束后靠 setTimeout(gapMs) 再播下一条，息屏后定时器不执行 → 播完当前一条就停。
+     解决：
+       1) 接入 Media Session（媒体元数据 / 播放状态 / 锁屏播控），系统把页面识别为活跃媒体会话并保活；
+       2) 页面不可见（息屏或切后台）时跳过条目间隔，在 ended 回调里同步连播下一条，音频流不中断；
+       3) 双播放器交替，并提前把下一条 src 装到另一个播放器，切条零延迟；
+       4) 亮屏时仍按用户选择的间隔（0 / 0.4 / 0.9 / 1.8 秒）播放。 */
+  var MS = (typeof navigator !== "undefined" && navigator.mediaSession) || null;
+
+  function msSet(action, fn) {
+    if (!MS || !MS.setActionHandler) return;
+    try { MS.setActionHandler(action, fn); } catch (e) { }
+  }
+  function msState(st) {
+    if (!MS) return;
+    try { MS.playbackState = st; } catch (e) { }
+  }
+  function pageHidden() {
+    try { return !!document.hidden || document.visibilityState === "hidden"; } catch (e) { return false; }
+  }
+  function unitNames(uidStr) {
+    var m = /^u(\d+)_(\d+)_/.exec(uidStr || ""), out = { parte: "", sec: "" };
+    if (!m) return out;
+    var gid = parseInt(m[1], 10), sno = parseInt(m[2], 10);
+    for (var gi = 0; gi < META.grupos.length; gi++) {
+      var ps = META.grupos[gi].partes;
+      for (var pi = 0; pi < ps.length; pi++) if (ps[pi].gid === gid) {
+        out.parte = ps[pi].name || "";
+        var ss = ps[pi].secs || [];
+        for (var si = 0; si < ss.length; si++) if (ss[si].no === sno) { out.sec = ss[si].name || ""; break; }
+        return out;
+      }
+    }
+    return out;
+  }
+  function updateMediaMeta(it) {
+    if (!MS || typeof MediaMetadata === "undefined" || !it) return;
+    try {
+      var nm = unitNames(it.uid);
+      var zh = it.zh || "", es = it.es || "";
+      var title, artist;
+      if (it.lang === "zh") { title = zh || es; artist = es ? (es + " · 中文") : "中文"; }
+      else { title = es || zh; artist = zh ? (zh + " · 意大利语") : "意大利语"; }
+      MS.metadata = new MediaMetadata({
+        title: title || "意大利语单词随身背",
+        artist: artist || "意大利语单词随身背",
+        album: (nm.parte ? nm.parte + " · " : "") + (nm.sec || "意语单词随身背")
+      });
+    } catch (e) { }
+  }
+  function setupMediaSession() {
+    if (!MS) return;
+    msSet("play", function () { if (!P.playing) startPlay(); });
+    msSet("pause", function () { if (P.playing) pausePlay(); });
+    msSet("stop", function () { stopPlay(false); });
+    msSet("previoustrack", function () { jumpUnit(-1); });
+    msSet("nexttrack", function () { jumpUnit(1); });
+  }
+  // 把下一条音频预装到空闲播放器（双缓冲），ended 后可直接 play()
+  function primeNext() {
+    var nx = P.list[P.i + 1];
+    if (!nx) return;
+    var b = P.players[P.cur ^ 1];
+    if (b._key === nx.src) return;
+    try {
+      b.pause();
+      b.src = nx.src;
+      b._key = nx.src;
+      b.load();
+    } catch (e) { }
+  }
 
   function rate() { return parseFloat(el("rateSel").value) || 1; }
   function gapMs() { return parseInt(el("gapSel").value, 10) || 0; }
@@ -467,8 +551,8 @@
 
   // 阳性（原形）音频；有阴性形态时紧随其后播阴性
   function pushIt(L, u, lang) {
-    L.push({ src: AUDIO + u.ae, uid: u.id, lang: lang });
-    if (u.af) L.push({ src: AUDIO + u.af, uid: u.id, lang: lang });
+    L.push({ src: AUDIO + u.ae, uid: u.id, lang: lang, es: u.es, zh: u.zh });
+    if (u.af) L.push({ src: AUDIO + u.af, uid: u.id, lang: lang, es: u.es, zh: u.zh });
   }
 
   function expand() {
@@ -476,15 +560,15 @@
     if (m === "it-zh") {
       P.units.forEach(function (u) {
         pushIt(L, u, "it");
-        L.push({ src: AUDIO + u.az, uid: u.id, lang: "zh" });
+        L.push({ src: AUDIO + u.az, uid: u.id, lang: "zh", es: u.es, zh: u.zh });
       });
     } else if (m === "all-it-zh") {
       P.units.forEach(function (u) { pushIt(L, u, "it"); });
-      P.units.forEach(function (u) { L.push({ src: AUDIO + u.az, uid: u.id, lang: "zh" }); });
+      P.units.forEach(function (u) { L.push({ src: AUDIO + u.az, uid: u.id, lang: "zh", es: u.es, zh: u.zh }); });
     } else if (m === "it-only") {
       P.units.forEach(function (u) { pushIt(L, u, "it"); });
     } else {
-      P.units.forEach(function (u) { L.push({ src: AUDIO + u.az, uid: u.id, lang: "zh" }); });
+      P.units.forEach(function (u) { L.push({ src: AUDIO + u.az, uid: u.id, lang: "zh", es: u.es, zh: u.zh }); });
     }
     P.list = L; P.i = 0;
   }
@@ -604,21 +688,30 @@
     var a = P.players[P.cur];
     P.busy = false;
     try { a.pause(); } catch (e) { }
-    a.src = it.src;
+    if (a._key !== it.src) { a.src = it.src; a._key = it.src; }
     a.playbackRate = rate();
-    a.onended = function () { if (P.busy) return; P.busy = true; advance(); };
-    a.onerror = function () { P.err++; if (P.busy) return; P.busy = true; advance(); };
+    a.onended = function () { if (!P.playing || P.busy) return; P.busy = true; advance(); };
+    a.onerror = function () { if (!P.playing) return; P.err++; if (P.busy) return; P.busy = true; advance(); };
     var pr = a.play();
-    if (pr && pr.catch) pr.catch(function () { if (!P.busy) { P.busy = true; advance(); } });
+    if (pr && pr.catch) pr.catch(function () { if (!P.playing || P.busy) return; P.busy = true; advance(); });
     highlight(it.uid);
     updateProgress();
+    updateMediaMeta(it);
+    msState("playing");
+    primeNext();
     preloadNext();
   }
 
   function advance() {
     P.i++; P.cur ^= 1;
-    clearTimeout(P.timer);
-    P.timer = setTimeout(step, gapMs());
+    clearTimeout(P.timer); P.timer = null;
+    var g = gapMs();
+    // 息屏/切后台时系统会冻结定时器：跳过条目间隔，立即同步连播下一条，保持音频流持续
+    if (g > 0 && !pageHidden()) {
+      P.timer = setTimeout(function () { P.timer = null; step(); }, g);
+    } else {
+      step();
+    }
   }
 
   function doStart() {
@@ -632,7 +725,7 @@
     if (P.i >= P.list.length) P.i = 0;
     P.playing = true;
     el("playBtn").classList.add("playing");
-    clearTimeout(P.timer);
+    clearTimeout(P.timer); P.timer = null;
     step();
   }
 
@@ -649,8 +742,9 @@
   function pausePlay() {
     P.playing = false;
     el("playBtn").classList.remove("playing");
-    clearTimeout(P.timer);
+    clearTimeout(P.timer); P.timer = null;
     P.players.forEach(function (a) { try { a.pause(); } catch (e) { } });
+    msState("paused");
   }
 
   function stopPlay(finished) {
@@ -677,7 +771,7 @@
     for (var j = 0; j < P.list.length; j++) if (P.list[j].uid === target) { ni = j; break; }
     if (ni < 0) return;
     P.i = ni;
-    if (P.playing) { clearTimeout(P.timer); step(); }
+    if (P.playing) { clearTimeout(P.timer); P.timer = null; step(); }
     else { highlight(target); updateProgress(); }
   }
 
@@ -896,7 +990,7 @@
       var r = this.getBoundingClientRect();
       var pct = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
       P.i = Math.min(P.list.length - 1, Math.floor(pct * P.list.length));
-      if (P.playing) { clearTimeout(P.timer); step(); } else updateProgress();
+      if (P.playing) { clearTimeout(P.timer); P.timer = null; step(); } else updateProgress();
     };
 
     el("search").addEventListener("input", function () {
@@ -962,6 +1056,16 @@
       else if (e.key === "ArrowRight") { e.preventDefault(); jumpUnit(1); }
       else if (e.key === "/") { e.preventDefault(); el("search").focus(); }
     });
+
+    // 息屏 / 切后台瞬间若正处在条目间隔定时器里：立即连播下一条，避免定时器被系统冻结
+    document.addEventListener("visibilitychange", function () {
+      if (!P.playing) return;
+      if (pageHidden() && P.timer) {
+        clearTimeout(P.timer); P.timer = null;
+        step();
+      }
+    });
+    setupMediaSession();
 
     prefetchData();
 
