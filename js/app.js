@@ -98,16 +98,23 @@
   function savePos() { try { localStorage.setItem(LS_POS, JSON.stringify({ g: state.g, p: state.p, s: state.s })); } catch (e) { } }
 
   /* ---------- 数据加载 ---------- */
+  var LOAD_CB = {};          // 同一大类并发加载时合并回调，避免重复注入 script
   function loadParte(gid, cb) {
     if (DATA[gid]) { cb(DATA[gid]); return; }
+    if (LOAD_CB[gid]) { LOAD_CB[gid].push(cb); return; }
+    LOAD_CB[gid] = [cb];
     var s = document.createElement("script");
     s.src = "data/sec/" + gid + ".js";
+    function fin(d) {
+      var cbs = LOAD_CB[gid] || []; delete LOAD_CB[gid];
+      cbs.forEach(function (f) { f(d); });
+    }
     s.onload = function () {
       var d = (window.BOOK_DATA || {})[gid] || null;
       if (d) DATA[gid] = d;
-      s.remove(); cb(d);
+      s.remove(); fin(d);
     };
-    s.onerror = function () { s.remove(); cb(null); };
+    s.onerror = function () { s.remove(); fin(null); };
     document.head.appendChild(s);
   }
   /* 按需加载若干 Parte（本篇/全书共用） */
@@ -127,30 +134,32 @@
   }
 
   /* ---------- 目录（篇 → Parte → Sezione） ---------- */
+  // 目录只在初始化时构建一次；之后切节仅做状态同步（展开 / 当前项高亮 / 已学绿点 / 计数），
+  // 不再每次 render 都 innerHTML 全量重建 64KB 的整棵目录 DOM（原实现每次切节重写 ~490 个节点，明显掉帧）。
+  var TOC = { built: false, gNodes: [], pNodes: [], secs: [], secMap: {}, active: null, openKey: "", countTxt: "" };
+
   function renderToc() {
+    if (!TOC.built) buildToc();
+    syncToc();
+  }
+
+  function buildToc() {
     var toc = el("toc"), h = "";
     META.grupos.forEach(function (gr, gi) {
-      var openG = (gi === state.g);
-      var dn = gr.partes.filter(function (pt) {
-        return pt.secs.filter(function (s) { return state.done[pt.gid + "-" + s.no]; }).length;
-      }).length;
-      h += '<div class="grupo' + (openG ? " open" : "") + '" data-g="' + gi + '">'
+      h += '<div class="grupo" data-g="' + gi + '">'
         + '<div class="grupo-hd" data-g="' + gi + '"><span class="caret">▶</span>'
         + '<span class="gname">' + esc(gr.name) + '</span>'
         + '<span class="gcount">' + gr.partes.length + '</span></div><div class="parte-list">';
       gr.partes.forEach(function (pt, pi) {
-        var openP = openG && pi === state.p;
-        h += '<div class="parte-item' + (openP ? " open" : "") + '" data-g="' + gi + '" data-p="' + pi + '">'
+        h += '<div class="parte-item" data-g="' + gi + '" data-p="' + pi + '">'
           + '<div class="parte-hd" data-g="' + gi + '" data-p="' + pi + '">'
           + '<span class="caret">▶</span><span class="pno">' + pt.no + '</span>'
           + '<span class="pname">' + esc(pt.name) + '</span></div><div class="sec-list">';
         pt.secs.forEach(function (s, si) {
-          var act = (gi === state.g && pi === state.p && si === state.s);
-          h += '<div class="sec-item' + (act ? " active" : "") + '" data-g="' + gi
+          h += '<div class="sec-item" data-g="' + gi
             + '" data-p="' + pi + '" data-s="' + si + '">'
             + '<span class="sno">' + s.no + '</span>'
             + '<span class="sname">' + esc(s.name) + '</span>'
-            + (state.done[pt.gid + "-" + s.no] ? '<span class="sdot"></span>' : '')
             + '</div>';
         });
         h += '</div></div>';
@@ -158,16 +167,52 @@
       h += '</div></div>';
     });
     toc.innerHTML = h;
-    var nv = FLAT.length;
-    var ns = 0, nd = 0;
-    META.grupos.forEach(function (gr) {
-      gr.partes.forEach(function (pt) {
-        ns += pt.secs.length;
-        pt.secs.forEach(function (s) { if (state.done[pt.gid + "-" + s.no]) nd++; });
-      });
-    });
-    el("sideCount").textContent = META.grupos.length + " 篇 · " + nv + " 大类 · " + ns
+
+    TOC.gNodes = Array.prototype.slice.call(toc.querySelectorAll(".grupo"));
+    TOC.pNodes = Array.prototype.slice.call(toc.querySelectorAll(".parte-item"));
+    var snodes = toc.querySelectorAll(".sec-item");
+    TOC.secs = []; TOC.secMap = {};
+    for (var i = 0; i < snodes.length; i++) {
+      var node = snodes[i];
+      var g = +node.getAttribute("data-g"), p = +node.getAttribute("data-p"), s = +node.getAttribute("data-s");
+      var pt = META.grupos[g].partes[p], sm = pt.secs[s];
+      var rec = { node: node, g: g, p: p, s: s, key: pt.gid + "-" + sm.no, dot: null };
+      TOC.secs.push(rec);
+      TOC.secMap[g + "-" + p + "-" + s] = rec;
+    }
+    TOC.built = true; TOC.active = null; TOC.openKey = ""; TOC.countTxt = "";
+  }
+
+  function syncToc() {
+    var g = state.g, p = state.p, s = state.s, i;
+    // 手风琴展开：仅当前所在篇、当前大类展开
+    var ok = g + "-" + p;
+    if (TOC.openKey !== ok) {
+      TOC.openKey = ok;
+      for (i = 0; i < TOC.gNodes.length; i++) TOC.gNodes[i].classList.toggle("open", i === g);
+      for (i = 0; i < TOC.pNodes.length; i++) {
+        var pn = TOC.pNodes[i];
+        pn.classList.toggle("open", +pn.getAttribute("data-g") === g && +pn.getAttribute("data-p") === p);
+      }
+    }
+    // 当前小节高亮
+    var want = TOC.secMap[g + "-" + p + "-" + s] || null;
+    if (TOC.active !== want) {
+      if (TOC.active) TOC.active.node.classList.remove("active");
+      if (want) want.node.classList.add("active");
+      TOC.active = want;
+    }
+    // 已学绿点 + 计数
+    var nd = 0;
+    for (i = 0; i < TOC.secs.length; i++) {
+      var e = TOC.secs[i], done = !!state.done[e.key];
+      if (done) nd++;
+      if (done && !e.dot) { e.dot = document.createElement("span"); e.dot.className = "sdot"; e.node.appendChild(e.dot); }
+      else if (!done && e.dot) { e.node.removeChild(e.dot); e.dot = null; }
+    }
+    var txt = META.grupos.length + " 篇 · " + FLAT.length + " 大类 · " + TOC.secs.length
       + " 小节 · 已学 " + nd;
+    if (txt !== TOC.countTxt) { TOC.countTxt = txt; el("sideCount").textContent = txt; }
   }
 
   /* ---------- 内容 ---------- */
@@ -207,8 +252,8 @@
       bindContent();
       stopPlay();
       renderToc();
-      // 延迟到下一帧预取本节音频，避免阻塞首屏渲染
-      setTimeout(function () { preloadSectionAudio(sec); }, 0);
+      // 预热本节音频（内部延迟 ~450ms 入队并按节取消，连续切节时不发无效请求）
+      preloadSectionAudio(sec);
     });
   }
 
@@ -485,33 +530,64 @@
   /* 音频预热：用 fetch 把文件拉入浏览器 HTTP 缓存（带并发上限 WARM_MAX）。
      不长期持有 <audio> 对象，避免一次性 new 上百个 media 元素占满 CDN 的 ~6 条并发连接、
      把用户真正点击的播放请求堵在队列后面（表现为“不能即时播放”）。
-     点击发音时每次 new Audio(src)，文件已在 HTTP 缓存中，即时出声。 */
-  var WARM = {}, WARM_Q = [], WARM_RUN = 0, WARM_MAX = 4;
-  function warmAudio(src) {
-    if (!src || WARM[src]) return;
-    WARM[src] = true; WARM_Q.push(src); pumpWarm();
-  }
+     点击发音时每次 new Audio(src)，文件已在 HTTP 缓存中，即时出声。
+     切节时：上一节尚未开始的预热任务会被取消（gen 标记），且每条之间留 WARM_GAP 间隔，
+     避免连续切节时积压的几十条预热请求抢占带宽/连接，拖慢切节与页面加载。 */
+  var WARM = {}, WARM_Q = [], WARM_RUN = 0, WARM_MAX = 3;
+  var WARM_GAP = 70, WARM_NEXT = 0, WARM_TICK = 0, WARM_GEN = 0, WARM_START = 0;
+
+  function warmNow() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
+  function warmDone() { WARM_RUN--; pumpWarm(); }
   function pumpWarm() {
-    while (WARM_RUN < WARM_MAX && WARM_Q.length) {
-      var src = WARM_Q.shift();
+    var now = warmNow();
+    while (WARM_RUN < WARM_MAX && WARM_Q.length && now >= WARM_NEXT) {
+      WARM_NEXT = now + WARM_GAP;
+      var item = WARM_Q.shift();
       WARM_RUN++;
-      fetch(src, { cache: "force-cache" })
-        .then(function () { WARM_RUN--; pumpWarm(); })
-        .catch(function () { WARM_RUN--; pumpWarm(); });
+      fetch(item.src, { cache: "force-cache" }).then(warmDone, warmDone);
+    }
+    if (WARM_Q.length && WARM_RUN < WARM_MAX && !WARM_TICK) {
+      WARM_TICK = setTimeout(function () { WARM_TICK = 0; pumpWarm(); },
+        Math.max(30, WARM_NEXT - now));
     }
   }
-  // 进入某小节后预取该节全部音频（意/中/阴性形态），使点击发音即时响应
+  // 立即入队并插到队首（播放预取 / 学习模式用，优先于小节的批量预热）
+  function warmAudio(src) {
+    if (!src || WARM[src]) return;
+    WARM[src] = true;
+    WARM_Q.unshift({ src: src, gen: 0 });
+    pumpWarm();
+  }
+  // 丢弃上一节尚未开始的小节预热项（已发出的请求无法撤回，最多 WARM_MAX 条）
+  function dropSectionWarm() {
+    for (var i = WARM_Q.length - 1; i >= 0; i--) {
+      if (WARM_Q[i].gen) { delete WARM[WARM_Q[i].src]; WARM_Q.splice(i, 1); }
+    }
+  }
+  // 进入某小节后预取该节全部音频（意/中/阴性形态），使点击发音即时响应。
+  // 延迟 450ms 才真正入队：连续快速切节时上一节的预热根本不会发出。
   function preloadSectionAudio(sec) {
     if (!sec) return;
-    ["w", "s", "e"].forEach(function (k) {
-      (sec[k] || []).forEach(function (it) {
-        if (Array.isArray(it)) {
-          if (it[3]) warmAudio(AUDIO + it[3]);
-          if (it[4]) warmAudio(AUDIO + it[4]);
-          if (it[7]) warmAudio(AUDIO + it[7]); // 阴性形态音频
-        }
+    WARM_GEN++;
+    var gen = WARM_GEN;
+    dropSectionWarm();
+    clearTimeout(WARM_START);
+    WARM_START = setTimeout(function () {
+      if (gen !== WARM_GEN) return;
+      var list = [];
+      ["w", "s", "e"].forEach(function (k) {
+        (sec[k] || []).forEach(function (it) {
+          if (!Array.isArray(it)) return;
+          if (it[3]) list.push(AUDIO + it[3]);
+          if (it[4]) list.push(AUDIO + it[4]);
+          if (it[7]) list.push(AUDIO + it[7]); // 阴性形态音频
+        });
       });
-    });
+      list.forEach(function (src) {
+        if (!WARM[src]) { WARM[src] = true; WARM_Q.push({ src: src, gen: gen }); }
+      });
+      pumpWarm();
+    }, 450);
   }
 
   function step() {
@@ -734,6 +810,31 @@
     if (h > 0) document.documentElement.style.setProperty("--player-h", h + "px");
   }
 
+  /* 空闲时逐个大类预取词库脚本（50 个文件合计 <1MB）：切节时直接从内存 DATA 渲染，
+     不再出现点一下要等 data/sec/*.js 下载的空档。当前篇剩余大类优先，其后按顺序补齐其余。 */
+  function prefetchData() {
+    var curG = state.g, curGid = curParte().gid;
+    var order = [], i;
+    META.grupos[curG].partes.forEach(function (pt) { order.push(pt); });
+    FLAT.forEach(function (f) { if (f.g !== curG) order.push(f); });
+    var start = 0;
+    for (i = 0; i < order.length; i++) if (order[i].gid === curGid) { start = i + 1; break; }
+    order = order.slice(start).concat(order.slice(0, start));
+
+    var idx = 0;
+    function idle(fn) {
+      if (window.requestIdleCallback) window.requestIdleCallback(fn, { timeout: 1200 });
+      else setTimeout(fn, 60);
+    }
+    function step() {
+      while (idx < order.length && DATA[order[idx].gid]) idx++;
+      if (idx >= order.length) return;
+      var pt = order[idx++];
+      loadParte(pt.gid, function () { idle(step); });
+    }
+    idle(step);
+  }
+
   function init() {
     buildFlat();
     loadLS();
@@ -862,10 +963,7 @@
       else if (e.key === "/") { e.preventDefault(); el("search").focus(); }
     });
 
-    setTimeout(function () {
-      var fi = flatIndex();
-      for (var k = 1; k <= 2; k++) if (FLAT[fi + k]) loadParte(FLAT[fi + k].gid, function () { });
-    }, 1200);
+    prefetchData();
 
     initStudy();
     render();
