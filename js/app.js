@@ -538,6 +538,14 @@
   // 在当前条目上重新 play（系统暂停后恢复 / 拦截后重试）
   function resumeNow() {
     if (!P.playing) return;
+    // 连续流模式：音频元素本身就是整条流，只需继续播放（已缓冲数据不依赖 JS 切条）
+    if (STR.on && STR.list === P.list) {
+      var sa = P.audio;
+      if (!sa.paused && !sa.ended) return;
+      if (sa.ended) { try { sa.currentTime = 0; } catch (e) { } }
+      streamPlay();
+      return;
+    }
     var a = P.audio, it = P.list[P.i];
     if (!it || a._key !== it.src) { step(); return; }
     if (!a.paused) return;                   // 已经在播
@@ -582,18 +590,27 @@
   }
   function failStop() {
     pausePlay();
+    if (STR.on) streamDestroy();
     el("plLabel").textContent = "播放出错，请检查网络后重试";
   }
   // 常驻播放器事件（只绑定一次）
   function bindEngine() {
     var a = P.audio;
     a.addEventListener("ended", function () {
+      if (STR.on && STR.list === P.list) {
+        if (P.playing && !P.blocked) streamEnded();
+        return;
+      }
       if (!P.playing || P.blocked) return;
       var it = P.list[P.i];
       if (!it || a._key !== it.src) return;
       advance();
     });
     a.addEventListener("error", function () {
+      if (STR.on && STR.list === P.list) {
+        if (P.playing) streamFallback();     // 流媒体出错 → 退回逐条引擎
+        return;
+      }
       if (!P.playing || P.blocked) return;
       var it = P.list[P.i];
       if (!it || a._key !== it.src) return;
@@ -606,18 +623,45 @@
       if (!a.paused) return;                 // 程序内 pause 后马上又 play() 了
       if (P.timer) return;                   // 条目间隔期间的正常暂停
       if (a.ended) return;
+      if (!STR.on && a._key !== (P.list[P.i] && P.list[P.i].src)) return;  // 旧音频残留事件
       // 外部暂停（系统抢焦点/息屏被浏览器暂停/通知栏暂停）→ 自动尝试恢复
       scheduleResume();
     });
     a.addEventListener("playing", function () {
       P.err = 0; P.retryN = 0; P.blocked = false; clearRetry();
-      if (P.playing) msState("playing");
+      if (P.playing) { msState("playing"); if (STR.on) streamPump(); }
+    });
+    // 连续流：时间推进 → 同步当前条目（高亮/进度/锁屏信息）并继续补充缓冲
+    a.addEventListener("timeupdate", function () {
+      if (!STR.on || STR.list !== P.list || !P.playing) return;
+      var gi = streamTimeToIndex(a.currentTime);
+      if (gi != null && gi !== P.i && P.list[gi]) {
+        P.i = gi;
+        var it = P.list[gi];
+        highlight(it.uid); updateProgress(); updateMediaMeta(it);
+      }
+      streamPump();
     });
   }
   // 看门狗：被外部挂起/事件丢失时兜底
   var WD_STALL = 0;
   function watchdog() {
     if (!P.playing) { WD_STALL = 0; return; }
+    if (STR.on && STR.list === P.list) {
+      var sa = P.audio;
+      if (!STR.sb) {
+        if (STR.born && Date.now() - STR.born > 5000) streamFallback();  // MediaSource 迟迟没打开 → 退回逐条引擎
+        return;
+      }
+      if (sa.ended) { if (!P.blocked) streamEnded(); return; }
+      if (sa.paused) { if (!P.blocked) scheduleResume(); return; }
+      streamPump();
+      if (sa.readyState < 3) {
+        WD_STALL++;
+        if (WD_STALL >= 8) { WD_STALL = 0; startStream(P.i); }   // 长时间读不出数据（缓冲被系统挂起）→ 从当前条重建流
+      } else WD_STALL = 0;
+      return;
+    }
     if (P.timer) return;
     var a = P.audio, it = P.list[P.i];
     if (!it || a._key !== it.src) {
@@ -636,6 +680,366 @@
       WD_STALL++;
       if (WD_STALL >= 8) { WD_STALL = 0; step(); }
     } else WD_STALL = 0;
+  }
+
+  /* ================= 连续流播放引擎（MediaSource） =================
+     逐条切换 <audio src> 在息屏/后台有两个死穴：部分国产浏览器会冻结页面 JS（ended 回调不执行，
+     下一条永远不播），或在后台拒绝换源后的 play()。二者都表现为「播几条就停」。
+     这里把整份播放列表的 mp3 帧顺序喂给同一个 MediaSource，音频管线连续播放：
+     条目之间不需要 JS 参与，即使息屏后 JS 被冻结，已缓冲的内容也会一直播下去；
+     高亮/进度/锁屏信息通过 timeupdate 按时间轴反查条目，只影响界面不影响出声。
+     MSE 不可用或出错的浏览器自动退回原来的逐条播放引擎（stepOld）。 */
+  var MSE_OK = !!(window.MediaSource && window.MediaSource.isTypeSupported &&
+    MediaSource.isTypeSupported("audio/mpeg"));
+  var STREAM_AHEAD = 1200;                    // 前台提前缓冲秒数（约 7MB / 20 分钟）
+  var STREAM_AHEAD_HIDDEN = 2400;             // 切后台/息屏瞬间加大缓冲（约 14MB / 40 分钟）
+  var STREAM_FETCH_MAX = 8;                   // 并行抓取条数
+  var STREAM_EVICT_BYTES = 32 * 1024 * 1024;  // 已追加体量超过 32MB 才清理较早的缓冲
+  var STR = {
+    on: false, fallback: false, gen: 0, ms: null, sb: null, url: null,
+    list: null, k0: 0, n: 0, t0: [], t1: [], durEst: [],
+    cur: 0, cursor: 0, fetchNext: 0, fetching: 0, bufs: {}, op: "",
+    opJ: 0, opT: 0, opLen: 0, opGapDur: 0, opEnd: 0,
+    ended: false, bytesAppended: 0, removedTo: 0, errConsec: 0,
+    aheadTarget: 0, born: 0, gapCache: {}
+  };
+  // 0.1 秒静音 MP3（24kHz / 48kbps / 单声道，7 帧 = 0.168s，纯 MP3 帧无 ID3），
+  // 用于在连续流里还原「条目间隔」：追加若干遍静音帧即可在时间轴上留出停顿
+  var SILENCE_B64 = "//NkxAAAAANIAAAAAExBTUVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NkxHwAAANIAAAAAFVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NkxHwAAANIAAAAAFVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NkxHwAAANIAAAAAFVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NkxHwAAANIAAAAAFVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NkxHwAAANIAAAAAFVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NkxHwAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV";
+  var SILENCE_U8 = null;
+  function silenceBytes() {
+    if (!SILENCE_U8) {
+      try {
+        var bin = atob(SILENCE_B64), u = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+        SILENCE_U8 = u;
+      } catch (e) { SILENCE_U8 = new Uint8Array(0); }
+    }
+    return SILENCE_U8;
+  }
+  function gapBytes(rep) {
+    var key = String(rep);
+    if (STR.gapCache[key]) return STR.gapCache[key];
+    var sil = silenceBytes(), one = sil.length;
+    if (!one) return null;
+    var out = new Uint8Array(one * rep);
+    for (var i = 0; i < rep; i++) out.set(sil, i * one);
+    STR.gapCache[key] = out;
+    return out;
+  }
+  // 去掉 ID3v2 头 / ID3v1 尾，只留纯 MP3 帧（MSE 的 mp3 解析器要求帧流连续）
+  function cleanMp3(u) {
+    var s = 0, e = u.length;
+    if (e - s > 10 && u[s] === 0x49 && u[s + 1] === 0x44 && u[s + 2] === 0x33) {
+      var sz = ((u[s + 6] & 0x7f) << 21) | ((u[s + 7] & 0x7f) << 14) | ((u[s + 8] & 0x7f) << 7) | (u[s + 9] & 0x7f);
+      s += 10 + sz + ((u[s + 5] & 0x10) ? 10 : 0);
+    }
+    if (e - s > 128 && u[e - 128] === 0x54 && u[e - 127] === 0x41 && u[e - 126] === 0x47) e -= 128;
+    if (s === 0 && e === u.length) return u;
+    if (s >= e) return new Uint8Array(0);
+    return u.subarray(s, e);
+  }
+  // 逐帧扫描 MP3 头统计精确时长（秒）：24kHz/48kbps 下每帧 576 采样 = 24ms
+  function mp3Duration(u) {
+    var BR1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    var BR2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    var SR1 = [44100, 48000, 32000], SR2 = [22050, 24000, 16000], SR25 = [11025, 12000, 8000];
+    var i = 0, n = u.length, samples = 0, rate = 24000, frames = 0, guard = 0;
+    while (i + 4 <= n && guard++ < 20000) {
+      if (u[i] !== 0xFF || (u[i + 1] & 0xE0) !== 0xE0) { i++; continue; }
+      var ver = (u[i + 1] >> 3) & 3, layer = (u[i + 1] >> 1) & 3;
+      if (ver === 1 || layer !== 1) { i++; continue; }
+      var b2 = u[i + 2], bri = (b2 >> 4) & 15, sri = (b2 >> 2) & 3, pad = (b2 >> 1) & 1;
+      if (bri === 0 || bri === 15 || sri === 3) { i++; continue; }
+      var sr = ver === 3 ? SR1[sri] : (ver === 2 ? SR2[sri] : SR25[sri]);
+      var br = ver === 3 ? BR1[bri] : BR2[bri];
+      var spf = ver === 3 ? 1152 : 576;
+      var fl = Math.floor((ver === 3 ? 144 : 72) * br * 1000 / sr) + pad;
+      if (fl < 24 || i + fl > n) break;
+      samples += spf; rate = sr; frames++;
+      i += fl;
+    }
+    if (!frames) return 0;
+    return samples / rate;
+  }
+
+  function streamDestroy() {
+    STR.gen++;
+    var url = STR.url;
+    STR.on = false; STR.ms = null; STR.sb = null; STR.url = null;
+    STR.list = null; STR.k0 = 0; STR.n = 0;
+    STR.t0 = []; STR.t1 = []; STR.durEst = [];
+    STR.cur = 0; STR.cursor = 0; STR.fetchNext = 0; STR.fetching = 0;
+    STR.bufs = {}; STR.op = ""; STR.ended = false; STR.bytesAppended = 0;
+    STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0; STR.born = 0;
+    if (P.audio._key === "__stream__") P.audio._key = "";
+    if (url) { setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) { } }, 15000); }
+  }
+
+  function streamFetch(j, gen) {
+    STR.fetching++;
+    var item = STR.list && STR.list[STR.k0 + j];
+    if (!item) {
+      STR.fetching--;
+      STR.bufs[j] = new Uint8Array(0); STR.durEst[j] = 0;
+      return;
+    }
+    var src = item.src, tries = 0;
+    function finish(bytes, ok) {
+      if (gen !== STR.gen) return;
+      STR.fetching--;
+      if (ok) {
+        STR.bufs[j] = bytes;
+        STR.durEst[j] = mp3Duration(bytes);
+      } else {
+        STR.bufs[j] = new Uint8Array(0); STR.durEst[j] = 0;
+        STR.errConsec++;
+        if (STR.errConsec >= 12) { streamFallback(); return; }
+      }
+      streamPump();
+    }
+    function load() {
+      if (gen !== STR.gen) return;
+      var hit = ACACHE[src], p;
+      if (hit && hit.blob) p = hit.blob.arrayBuffer();
+      else p = fetch(src, { cache: "force-cache" }).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.arrayBuffer();
+      });
+      p.then(function (ab) {
+        if (gen !== STR.gen) return;
+        var c = cleanMp3(new Uint8Array(ab));
+        if (c.length < 24) throw new Error("bad mp3");
+        STR.errConsec = 0;
+        finish(c, true);
+      }).catch(function () {
+        if (gen !== STR.gen) return;
+        if (++tries < 3) { setTimeout(load, 250 * tries); return; }
+        finish(null, false);
+      });
+    }
+    load();
+  }
+
+  function streamPump() {
+    if (!STR.on || !STR.sb || !P.playing) return;
+    var gen = STR.gen, a = P.audio;
+    var target = STR.aheadTarget || STREAM_AHEAD;
+    var curT = a.currentTime || 0;
+    var aheadT = Math.max(0, STR.cursor - curT);
+    var j;
+    for (j = STR.cur; j < STR.fetchNext; j++) aheadT += STR.durEst[j] || 0.6;
+    while (STR.fetching < STREAM_FETCH_MAX && STR.fetchNext < STR.n &&
+           STR.fetchNext - STR.cur < 800 && aheadT < target) {
+      var k = STR.fetchNext++;
+      aheadT += 0.6;
+      streamFetch(k, gen);
+    }
+    streamAppendNext();
+  }
+
+  function streamAppendNext() {
+    if (!STR.on || !STR.sb || STR.op) return;
+    if (STR.cur >= STR.n) {
+      if (!STR.ended) {
+        try { STR.ms.endOfStream(); } catch (e) { }
+        STR.ended = true;
+      }
+      return;
+    }
+    var j = STR.cur;
+    if (STR.bufs[j] === undefined) return;      // 还没抓回，等 fetch 完成回调继续
+    var bytes = STR.bufs[j];
+    delete STR.bufs[j];
+    if (!bytes || !bytes.length || !STR.durEst[j]) {
+      STR.t0[j] = STR.cursor; STR.t1[j] = STR.cursor; STR.cur = j + 1;
+      streamPump();
+      return;
+    }
+    STR.op = "append"; STR.opJ = j; STR.opT = STR.cursor; STR.opLen = bytes.length;
+    try { STR.sb.appendBuffer(bytes); }
+    catch (e) {
+      STR.op = "";
+      STR.t0[j] = STR.cursor; STR.t1[j] = STR.cursor; STR.cur = j + 1;
+      streamPump();
+    }
+  }
+
+  function streamStartGap(j) {
+    var g = gapMs();
+    var rep = Math.max(1, Math.round(g / 168));
+    var bytes = gapBytes(rep);
+    if (!bytes) { STR.cur = j + 1; streamPump(); return; }
+    STR.op = "gap"; STR.opJ = j; STR.opGapDur = rep * 0.168;
+    try { STR.sb.appendBuffer(bytes); }
+    catch (e) {
+      STR.op = "";
+      STR.cursor += STR.opGapDur; STR.cur = j + 1;
+      streamPump();
+    }
+  }
+
+  function streamMaybeEvict() {
+    if (!STR.on || STR.op || STR.bytesAppended <= STREAM_EVICT_BYTES) return;
+    var t = P.audio.currentTime || 0;
+    var end = Math.floor(t - 120);
+    if (end <= STR.removedTo + 30) { STR.bytesAppended = STREAM_EVICT_BYTES - 1; return; }
+    STR.op = "remove"; STR.opEnd = end;
+    try { STR.sb.remove(0, end); }
+    catch (e) { STR.op = ""; STR.bytesAppended = STREAM_EVICT_BYTES - 1; }
+  }
+
+  function onSbUpdateEnd() {
+    if (!STR.on) return;
+    var op = STR.op;
+    STR.op = "";
+    if (op === "append") {
+      var j = STR.opJ;
+      STR.t0[j] = STR.opT;
+      STR.t1[j] = STR.opT + (STR.durEst[j] || 0);
+      STR.cursor = STR.t1[j];
+      STR.bytesAppended += STR.opLen || 0;
+      if (gapMs() > 0 && j < STR.n - 1) { streamStartGap(j); return; }
+      STR.cur = j + 1;
+      streamMaybeEvict();
+      streamPump();
+    } else if (op === "gap") {
+      STR.cursor += STR.opGapDur || 0;
+      STR.cur = STR.opJ + 1;
+      streamMaybeEvict();
+      streamPump();
+    } else if (op === "remove") {
+      STR.removedTo = STR.opEnd || STR.removedTo;
+      STR.bytesAppended = 0;
+      streamPump();
+    } else {
+      streamPump();
+    }
+  }
+
+  function streamTimeToIndex(t) {
+    if (!STR.on) return null;
+    var hi = Math.min(STR.cur, STR.n) - 1, lo = 0, best = -1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (STR.t0[mid] <= t + 0.02) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (best < 0) return null;
+    return STR.k0 + best;
+  }
+
+  function streamPlay() {
+    if (!P.playing) return;
+    var a = P.audio;
+    if (!a.paused && !a.ended) return;
+    P.blocked = false;
+    try { a.muted = false; a.playbackRate = rate(); } catch (e) { }
+    var seq = P.seq, pr = null;
+    try { pr = a.play(); } catch (e) { pr = null; }
+    if (pr && pr.then) {
+      pr.then(function () {
+        if (seq !== P.seq || !P.playing) return;
+        P.blocked = false; P.err = 0; P.retryN = 0;
+        msState("playing");
+      }, function (err) {
+        if (seq !== P.seq || !P.playing) return;
+        var nm = (err && err.name) || "";
+        if (nm === "AbortError") return;
+        if (nm === "NotAllowedError") { P.blocked = true; msState("paused"); scheduleResume(); return; }
+        P.err++;
+        if (P.err > 8) { failStop(); return; }
+        streamFallback();
+      });
+    }
+  }
+
+  function streamFallback() {
+    var was = STR.on;
+    STR.fallback = true;
+    if (was) streamDestroy();
+    P.blocked = false; P.err = 0; P.retryN = 0; clearRetry();
+    if (P.playing) stepOld(); else updateProgress();
+  }
+
+  function streamPlayIndex(gi) {
+    if (!STR.on || STR.list !== P.list) return false;
+    var j = gi - STR.k0;
+    if (j < 0 || j >= STR.n || j >= STR.cur) return false;
+    if (!(STR.t0[j] >= STR.removedTo - 0.05)) return false;
+    var a = P.audio, it = P.list[gi];
+    if (!it) return false;
+    P.i = gi;
+    clearTimeout(P.timer); P.timer = null;
+    clearRetry(); P.blocked = false; P.err = 0; P.retryN = 0;
+    try { a.currentTime = STR.t0[j] + (STR.t1[j] > STR.t0[j] ? 0.01 : 0); } catch (e) { }
+    try { a.muted = false; a.playbackRate = rate(); } catch (e) { }
+    highlight(it.uid); updateProgress(); updateMediaMeta(it); msState("playing");
+    if (P.playing) streamPlay();
+    return true;
+  }
+
+  function streamEnded() {
+    if (!STR.on || STR.list !== P.list) return;
+    var a = P.audio;
+    if (loopOn()) {
+      if (shuffleOn()) {
+        shuffle(P.units); expand(); P.i = 0;
+        startStream(0);
+        return;
+      }
+      P.i = 0;
+      var it = P.list[0];
+      if (it) { highlight(it.uid); updateProgress(); updateMediaMeta(it); }
+      msState("playing");
+      try { a.currentTime = 0; } catch (e) { }
+      P.seq++;
+      streamPlay();
+    } else stopPlay(true);
+  }
+
+  function startStream(startIdx) {
+    var a = P.audio;
+    if (!MSE_OK || STR.fallback || !P.list.length) { stepOld(); return; }
+    streamDestroy();
+    var list = P.list;
+    var gen = STR.gen;
+    var ms, url;
+    try {
+      ms = new MediaSource();
+      url = URL.createObjectURL(ms);
+    } catch (e) { streamFallback(); return; }
+    var k0 = Math.max(0, Math.min(startIdx | 0, list.length - 1));
+    STR.on = true; STR.ms = ms; STR.url = url; STR.list = list; STR.k0 = k0;
+    STR.n = list.length - k0;
+    STR.t0 = new Array(STR.n); STR.t1 = new Array(STR.n); STR.durEst = new Array(STR.n);
+    STR.cur = 0; STR.cursor = 0; STR.fetchNext = 0; STR.fetching = 0;
+    STR.bufs = {}; STR.op = ""; STR.ended = false; STR.bytesAppended = 0;
+    STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0;
+    STR.born = Date.now();
+    P.seq++;
+    a._key = "__stream__";
+    try { a.muted = false; a.playbackRate = rate(); } catch (e) { }
+    try { a.src = url; } catch (e) { streamFallback(); return; }
+    ms.addEventListener("sourceopen", function () {
+      if (gen !== STR.gen) return;
+      var sb;
+      try { sb = ms.addSourceBuffer("audio/mpeg"); }
+      catch (e) { streamFallback(); return; }
+      STR.sb = sb;
+      sb.addEventListener("updateend", function () { if (gen === STR.gen) onSbUpdateEnd(); });
+      sb.addEventListener("error", function () {
+        if (gen === STR.gen && P.playing) streamFallback();
+      });
+      streamPump();
+      streamPlay();
+    });
+    if (P.playing) {
+      var it = list[P.i] || list[k0];
+      if (it) { highlight(it.uid); updateMediaMeta(it); }
+      updateProgress();
+      msState("playing");
+      streamPlay();
+    }
   }
 
   function rate() { return parseFloat(el("rateSel").value) || 1; }
@@ -809,7 +1213,7 @@
     if (!blob || blob.size < 64 || ACACHE[src]) return;
     try {
       var url = URL.createObjectURL(blob);
-      ACACHE[src] = { url: url, size: blob.size, at: ++ACACHE_CLK };
+      ACACHE[src] = { url: url, size: blob.size, at: ++ACACHE_CLK, blob: blob };
       ACACHE_Q.push(src);
       ACACHE_N++; ACACHE_BYTES += blob.size;
       evictAudio();
@@ -882,6 +1286,27 @@
   }
 
   function step() {
+    if (!P.playing) return;
+    if (MSE_OK && !STR.fallback) {
+      if (STR.on && STR.list === P.list) { stepStream(); return; }
+      startStream(P.i);
+      return;
+    }
+    stepOld();
+  }
+  function stepStream() {
+    if (!P.playing) return;
+    if (P.i >= P.list.length) {
+      if (loopOn()) {
+        if (shuffleOn()) { shuffle(P.units); expand(); P.i = 0; startStream(0); return; }
+        P.i = 0; startStream(0); return;
+      }
+      stopPlay(true); return;
+    }
+    if (streamPlayIndex(P.i)) return;
+    startStream(P.i);
+  }
+  function stepOld() {
     if (!P.playing) return;
     if (P.i >= P.list.length) {
       if (loopOn()) {
@@ -980,6 +1405,7 @@
   function stopPlay(finished) {
     pausePlay();
     sayStop();
+    if (STR.on) streamDestroy();
     P.i = 0; P.dirty = true; P.err = 0; P.retryN = 0;
     el("plBar").style.width = finished ? "100%" : "0%";
     el("plLabel").textContent = "未播放";
@@ -989,7 +1415,25 @@
   // 暂停后继续：不从头重播当前条目，而是接着暂停处播（跳条/换范围/停止后仍从头开始）
   function tryResumePaused() {
     if (P.dirty || !P.list.length) return false;
-    var it = P.list[P.i], a = P.audio;
+    var a = P.audio;
+    if (STR.on && STR.list === P.list) {
+      if (!a.paused || a.ended) return false;
+      if (!(a.currentTime > 0.05)) return false;
+      // 暂停期间跳条 / 改了列表 → 流与 P.i 对不上，丢弃后从新条目重建
+      if (streamTimeToIndex(a.currentTime) !== P.i) { streamDestroy(); return false; }
+      P.playing = true;
+      P.err = 0; P.retryN = 0; P.blocked = false;
+      clearRetry();
+      sayStop();
+      el("playBtn").classList.add("playing");
+      var sit = P.list[P.i];
+      if (sit) { highlight(sit.uid); updateProgress(); updateMediaMeta(sit); }
+      msState("playing");
+      resumeNow();
+      return true;
+    }
+    if (STR.on) streamDestroy();
+    var it = P.list[P.i];
     if (!it || a._key !== it.src) return false;
     if (!a.paused || a.ended) return false;
     if (!(a.currentTime > 0.05)) return false;
@@ -1324,20 +1768,20 @@
         clearTimeout(P.timer); P.timer = null;
         clearRetry(); P.blocked = false; P.err = 0;
         step();
-      } else updateProgress();
+      } else { if (STR.on) streamDestroy(); updateProgress(); }
     };
     // 切换播放范围：播放中则按新范围立即继续播
     el("scopeSel").onchange = function () {
       var was = P.playing;
       P.dirty = true; P.i = 0;
       if (was) { pausePlay(); startPlay(); }
-      else updateProgress();
+      else { if (STR.on) streamDestroy(); updateProgress(); }
     };
     el("shuffleChk").onchange = function () {
       var was = P.playing;
       P.dirty = true; P.i = 0;
       if (was) { pausePlay(); startPlay(); }   // 重新收集并按新顺序洗牌
-      else updateProgress();
+      else { if (STR.on) streamDestroy(); updateProgress(); }
     };
     el("rateSel").onchange = function () {
       try { P.audio.playbackRate = rate(); } catch (e) { }
@@ -1433,7 +1877,11 @@
       if (!P.playing) return;
       if (pageHidden()) {
         if (P.timer) { clearTimeout(P.timer); P.timer = null; step(); }
-      } else wakeResume();
+        if (STR.on && STR.list === P.list) { STR.aheadTarget = STREAM_AHEAD_HIDDEN; streamPump(); }
+      } else {
+        if (STR.on) STR.aheadTarget = 0;
+        wakeResume();
+      }
     });
     window.addEventListener("focus", wakeResume);
     window.addEventListener("pageshow", wakeResume);
@@ -1734,5 +2182,5 @@
     el("studyDue").onchange = startStudy;
   }
 
-  window.__SV = { state: state, P: P, DATA: DATA, META: META, FLAT: FLAT, study: study };
+  window.__SV = { state: state, P: P, STR: STR, DATA: DATA, META: META, FLAT: FLAT, study: study };
 })();
