@@ -541,8 +541,8 @@
     // 连续流模式：音频元素本身就是整条流，只需继续播放（已缓冲数据不依赖 JS 切条）
     if (STR.on && STR.list === P.list) {
       var sa = P.audio;
-      if (!sa.paused && !sa.ended) return;
-      if (sa.ended) { try { sa.currentTime = 0; } catch (e) { } }
+      if (sa.ended) { if (!P.blocked) streamEnded(); return; }   // 播到 Blob 末尾：按循环/下一段/结束处理，不从头重播
+      if (!sa.paused) return;
       streamPlay();
       return;
     }
@@ -598,6 +598,7 @@
     var a = P.audio;
     a.addEventListener("ended", function () {
       if (STR.on && STR.list === P.list) {
+        if (STR.swapping) return;
         if (P.playing && !P.blocked) streamEnded();
         return;
       }
@@ -608,7 +609,7 @@
     });
     a.addEventListener("error", function () {
       if (STR.on && STR.list === P.list) {
-        if (P.playing) streamFallback();     // 流媒体出错 → 退回逐条引擎
+        if (P.playing) streamFallback("audio_error");     // 流媒体出错 → 退回逐条引擎
         return;
       }
       if (!P.playing || P.blocked) return;
@@ -620,6 +621,7 @@
     });
     a.addEventListener("pause", function () {
       if (!P.playing || P.blocked) return;
+      if (STR.swapping) return;              // 连续流换源瞬间的暂停属正常，不当作外部暂停
       if (!a.paused) return;                 // 程序内 pause 后马上又 play() 了
       if (P.timer) return;                   // 条目间隔期间的正常暂停
       if (a.ended) return;
@@ -649,17 +651,20 @@
     if (!P.playing) { WD_STALL = 0; return; }
     if (STR.on && STR.list === P.list) {
       var sa = P.audio;
-      if (!STR.sb) {
-        if (STR.born && Date.now() - STR.born > 5000) streamFallback();  // MediaSource 迟迟没打开 → 退回逐条引擎
+      if (!STR.started) {
+        // 还没拼出首个连续流：若长时间也没有任何抓取在途（资源都取不到）才退回逐条引擎
+        if (STR.born && Date.now() - STR.born > 12000 && !STR.fetching && !STR.startTimer) streamFallback("start_timeout");
         return;
       }
+      if (STR.swapping) return;                     // 换源续播中，不误判
       if (sa.ended) { if (!P.blocked) streamEnded(); return; }
       if (sa.paused) { if (!P.blocked) scheduleResume(); return; }
-      streamPump();
-      if (sa.readyState < 3) {
+      if (!pageHidden() && sa.readyState < 3) {
+        // 已有音频却长时间读不出（WebView 把媒体管线挂起/耗尽）→ 从当前条目重建连续流
         WD_STALL++;
-        if (WD_STALL >= 8) { WD_STALL = 0; startStream(P.i); }   // 长时间读不出数据（缓冲被系统挂起）→ 从当前条重建流
+        if (WD_STALL >= 5) { WD_STALL = 0; startStream(P.i); }
       } else WD_STALL = 0;
+      streamPump();
       return;
     }
     if (P.timer) return;
@@ -682,26 +687,34 @@
     } else WD_STALL = 0;
   }
 
-  /* ================= 连续流播放引擎（MediaSource） =================
+  /* ================= 连续流播放引擎（整段 MP3 Blob） =================
      逐条切换 <audio src> 在息屏/后台有两个死穴：部分国产浏览器会冻结页面 JS（ended 回调不执行，
      下一条永远不播），或在后台拒绝换源后的 play()。二者都表现为「播几条就停」。
-     这里把整份播放列表的 mp3 帧顺序喂给同一个 MediaSource，音频管线连续播放：
-     条目之间不需要 JS 参与，即使息屏后 JS 被冻结，已缓冲的内容也会一直播下去；
+     这里把整份播放列表的 mp3 帧按顺序拼成一个连续的 mp3 Blob 交给同一个 <audio> 播放：
+     条目之间不需要 JS 参与，即使息屏后 JS 被冻结，已拼进 Blob 的内容也会一直播下去；
      高亮/进度/锁屏信息通过 timeupdate 按时间轴反查条目，只影响界面不影响出声。
-     MSE 不可用或出错的浏览器自动退回原来的逐条播放引擎（stepOld）。 */
-  var MSE_OK = !!(window.MediaSource && window.MediaSource.isTypeSupported &&
-    MediaSource.isTypeSupported("audio/mpeg"));
-  var STREAM_AHEAD = 1200;                    // 前台提前缓冲秒数（约 7MB / 20 分钟）
-  var STREAM_AHEAD_HIDDEN = 2400;             // 切后台/息屏瞬间加大缓冲（约 14MB / 40 分钟）
-  var STREAM_FETCH_MAX = 8;                   // 并行抓取条数
-  var STREAM_EVICT_BYTES = 32 * 1024 * 1024;  // 已追加体量超过 32MB 才清理较早的缓冲
+     相比 MediaSource：不依赖各 WebView 对 audio/mpeg MSE 的支持（X5/WKWebView 未必支持），
+     也不受 Chromium MSE 音频缓冲配额（约 2~12MB，低内存机型更小）限制——Blob 就是普通媒体资源；
+     已抓回的音频按「连续就绪前缀」分批并入 Blob，播放中原地换源并保持播放位置。
+     单个 Blob 达到上限（条数/字节）后，播到结尾自动从下一段重建继续。
+     Blob 不可用或出错的浏览器自动退回原来的逐条播放引擎（stepOld）。 */
+  var STREAM_OK = !!(window.Blob && window.URL && URL.createObjectURL && window.Audio);
+  var FORCE_OLD = /[?&]old=1\b/.test(location.search || "");   // 调试用：?old=1 强制逐条引擎
+  var STREAM_AHEAD = 1800;                    // 前台预取时长目标（秒）
+  var STREAM_AHEAD_HIDDEN = 5400;             // 切后台/息屏瞬间加大预取目标
+  var STREAM_FETCH_MAX = 16;                  // 并行抓取条数：高延迟网络下并发越高，息屏前拼进 Blob 的内容越多
+  var STREAM_MAX_ITEMS = parseInt((/[?&]streammax=(\d+)/.exec(location.search || "") || [])[1], 10) || 1200;   // 单个连续流最多包含的条目数（约 50 分钟音频；?streammax=N 仅供测试）
+  var STREAM_MAX_BYTES = 24 * 1024 * 1024;    // 单个连续流字节上限
+  var STREAM_INIT_ITEMS = 5;                  // 攒够多少条就绪音频即起播（不等全量抓完）
   var STR = {
-    on: false, fallback: false, gen: 0, ms: null, sb: null, url: null,
+    on: false, fallback: false, gen: 0, url: null, blob: null,
     list: null, k0: 0, n: 0, t0: [], t1: [], durEst: [],
-    cur: 0, cursor: 0, fetchNext: 0, fetching: 0, bufs: {}, op: "",
-    opJ: 0, opT: 0, opLen: 0, opGapDur: 0, opEnd: 0,
+    cur: 0, cursor: 0, fetchNext: 0, fetching: 0, bufs: {},
+    op: "", opAt: 0, opLen: 0, opEnd: 0,
     ended: false, bytesAppended: 0, removedTo: 0, errConsec: 0,
-    aheadTarget: 0, born: 0, gapCache: {}
+    aheadTarget: 0, born: 0, gapCache: {}, why: "",
+    started: false, swapping: false, swapTok: 0, startTimer: 0,
+    chunkFull: false, nextExt: 8, blobBytes: 0
   };
   // 0.1 秒静音 MP3（24kHz / 48kbps / 单声道，7 帧 = 0.168s，纯 MP3 帧无 ID3），
   // 用于在连续流里还原「条目间隔」：追加若干遍静音帧即可在时间轴上留出停顿
@@ -765,13 +778,16 @@
 
   function streamDestroy() {
     STR.gen++;
+    clearTimeout(STR.startTimer); STR.startTimer = 0;
     var url = STR.url;
-    STR.on = false; STR.ms = null; STR.sb = null; STR.url = null;
+    STR.on = false; STR.url = null; STR.blob = null;
     STR.list = null; STR.k0 = 0; STR.n = 0;
     STR.t0 = []; STR.t1 = []; STR.durEst = [];
     STR.cur = 0; STR.cursor = 0; STR.fetchNext = 0; STR.fetching = 0;
-    STR.bufs = {}; STR.op = ""; STR.ended = false; STR.bytesAppended = 0;
-    STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0; STR.born = 0;
+    STR.bufs = {}; STR.op = ""; STR.opAt = 0; STR.opLen = 0; STR.opEnd = 0; STR.ended = false;
+    STR.bytesAppended = 0; STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0; STR.born = 0;
+    STR.started = false; STR.swapping = false; STR.chunkFull = false; STR.swapTok++;
+    STR.blobBytes = 0; STR.nextExt = 8; STR.why = "";
     if (P.audio._key === "__stream__") P.audio._key = "";
     if (url) { setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) { } }, 15000); }
   }
@@ -782,6 +798,7 @@
     if (!item) {
       STR.fetching--;
       STR.bufs[j] = new Uint8Array(0); STR.durEst[j] = 0;
+      streamPump();
       return;
     }
     var src = item.src, tries = 0;
@@ -794,7 +811,7 @@
       } else {
         STR.bufs[j] = new Uint8Array(0); STR.durEst[j] = 0;
         STR.errConsec++;
-        if (STR.errConsec >= 12) { streamFallback(); return; }
+        if (STR.errConsec >= 12) { streamFallback("fetch_fail"); return; }
       }
       streamPump();
     }
@@ -802,10 +819,8 @@
       if (gen !== STR.gen) return;
       var hit = ACACHE[src], p;
       if (hit && hit.blob) p = hit.blob.arrayBuffer();
-      else p = fetch(src, { cache: "force-cache" }).then(function (r) {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.arrayBuffer();
-      });
+      // 与预热队列共用同一次网络请求：命中在途请求直接复用，不重复下载
+      else p = fetchBlob(src).then(function (b) { return b.arrayBuffer(); });
       p.then(function (ab) {
         if (gen !== STR.gen) return;
         var c = cleanMp3(new Uint8Array(ab));
@@ -822,99 +837,135 @@
   }
 
   function streamPump() {
-    if (!STR.on || !STR.sb || !P.playing) return;
+    if (!STR.on || !P.playing) return;
     var gen = STR.gen, a = P.audio;
     var target = STR.aheadTarget || STREAM_AHEAD;
     var curT = a.currentTime || 0;
     var aheadT = Math.max(0, STR.cursor - curT);
     var j;
     for (j = STR.cur; j < STR.fetchNext; j++) aheadT += STR.durEst[j] || 0.6;
-    while (STR.fetching < STREAM_FETCH_MAX && STR.fetchNext < STR.n &&
-           STR.fetchNext - STR.cur < 800 && aheadT < target) {
+    while (!STR.chunkFull && STR.fetching < STREAM_FETCH_MAX && STR.fetchNext < STR.n &&
+           STR.fetchNext < STREAM_MAX_ITEMS && aheadT < target) {
       var k = STR.fetchNext++;
       aheadT += 0.6;
       streamFetch(k, gen);
     }
-    streamAppendNext();
+    streamExtend();
   }
 
-  function streamAppendNext() {
-    if (!STR.on || !STR.sb || STR.op) return;
-    if (STR.cur >= STR.n) {
-      if (!STR.ended) {
-        try { STR.ms.endOfStream(); } catch (e) { }
-        STR.ended = true;
+  // 把已抓回的「连续就绪前缀」拼进 Blob：首次攒够 STREAM_INIT_ITEMS 条即起播，
+  // 之后按翻倍的阈值把新到的音频并入同一个连续流（原地换源并保持播放位置）
+  function streamExtend() {
+    if (!STR.on) return;
+    var ready = 0;
+    while (STR.cur + ready < STR.n && STR.bufs[STR.cur + ready] !== undefined) ready++;
+    if (!STR.started) {
+      if (!ready) return;
+      var allDone = STR.fetching === 0 && (STR.fetchNext >= STR.n || STR.fetchNext >= STREAM_MAX_ITEMS);
+      if (ready < STREAM_INIT_ITEMS && !(allDone && ready >= 1)) return;
+      if (!STR.startTimer) {
+        // 稍等一个节拍，把同一轮返回的缓存音频一起并入首个 Blob（减少起播阶段换源）
+        STR.startTimer = setTimeout(function () {
+          STR.startTimer = 0;
+          if (STR.on && !STR.started) streamBuild(true);
+        }, 60);
       }
       return;
     }
-    var j = STR.cur;
-    if (STR.bufs[j] === undefined) return;      // 还没抓回，等 fetch 完成回调继续
-    var bytes = STR.bufs[j];
-    delete STR.bufs[j];
-    if (!bytes || !bytes.length || !STR.durEst[j]) {
-      STR.t0[j] = STR.cursor; STR.t1[j] = STR.cursor; STR.cur = j + 1;
-      streamPump();
-      return;
-    }
-    STR.op = "append"; STR.opJ = j; STR.opT = STR.cursor; STR.opLen = bytes.length;
-    try { STR.sb.appendBuffer(bytes); }
-    catch (e) {
-      STR.op = "";
-      STR.t0[j] = STR.cursor; STR.t1[j] = STR.cursor; STR.cur = j + 1;
-      streamPump();
-    }
+    if (STR.chunkFull || !ready || STR.swapping || pageHidden()) return;
+    var a = P.audio;
+    var rem = STR.cursor - (a.currentTime || 0);
+    // 门槛：新就绪条目达到翻倍阈值 / 剩余不足 30 秒 / 已无抓取在途（拿到的都应立即并入）
+    if (ready >= STR.nextExt || rem < 30 || STR.fetching === 0) streamBuild(false);
   }
 
-  function streamStartGap(j) {
-    var g = gapMs();
-    var rep = Math.max(1, Math.round(g / 168));
-    var bytes = gapBytes(rep);
-    if (!bytes) { STR.cur = j + 1; streamPump(); return; }
-    STR.op = "gap"; STR.opJ = j; STR.opGapDur = rep * 0.168;
-    try { STR.sb.appendBuffer(bytes); }
-    catch (e) {
-      STR.op = "";
-      STR.cursor += STR.opGapDur; STR.cur = j + 1;
-      streamPump();
+  function streamBuild(first) {
+    if (!STR.on) return false;
+    if (!first && STR.swapping) return false;
+    var n = STR.n, j = STR.cur;
+    var g = gapMs(), rep = g > 0 ? Math.max(1, Math.round(g / 168)) : 0;
+    var gap = rep ? gapBytes(rep) : null;
+    var gapDur = gap ? rep * 0.168 : 0;
+    var t = STR.cursor, parts = [], idxs = [], bytes = 0;
+    while (j < n && j < STREAM_MAX_ITEMS) {
+      var b = STR.bufs[j];
+      if (b === undefined) break;
+      var dur = STR.durEst[j] || 0;
+      var has = !!(b && b.length && dur > 0);
+      var useGap = has && !!gap && j < n - 1;
+      var add = has ? b.length + (useGap ? gap.length : 0) : 0;
+      if (add && STR.blobBytes + bytes + add > STREAM_MAX_BYTES && j > STR.cur) break;
+      idxs.push(j);
+      if (has) {
+        parts.push(b); bytes += b.length;
+        STR.t0[j] = t; t += dur; STR.t1[j] = t;
+        if (useGap) { parts.push(gap); bytes += gap.length; t += gapDur; }
+      } else {
+        STR.t0[j] = t; STR.t1[j] = t;
+      }
+      j++;
     }
-  }
-
-  function streamMaybeEvict() {
-    if (!STR.on || STR.op || STR.bytesAppended <= STREAM_EVICT_BYTES) return;
-    var t = P.audio.currentTime || 0;
-    var end = Math.floor(t - 120);
-    if (end <= STR.removedTo + 30) { STR.bytesAppended = STREAM_EVICT_BYTES - 1; return; }
-    STR.op = "remove"; STR.opEnd = end;
-    try { STR.sb.remove(0, end); }
-    catch (e) { STR.op = ""; STR.bytesAppended = STREAM_EVICT_BYTES - 1; }
-  }
-
-  function onSbUpdateEnd() {
-    if (!STR.on) return;
-    var op = STR.op;
-    STR.op = "";
-    if (op === "append") {
-      var j = STR.opJ;
-      STR.t0[j] = STR.opT;
-      STR.t1[j] = STR.opT + (STR.durEst[j] || 0);
-      STR.cursor = STR.t1[j];
-      STR.bytesAppended += STR.opLen || 0;
-      if (gapMs() > 0 && j < STR.n - 1) { streamStartGap(j); return; }
-      STR.cur = j + 1;
-      streamMaybeEvict();
-      streamPump();
-    } else if (op === "gap") {
-      STR.cursor += STR.opGapDur || 0;
-      STR.cur = STR.opJ + 1;
-      streamMaybeEvict();
-      streamPump();
-    } else if (op === "remove") {
-      STR.removedTo = STR.opEnd || STR.removedTo;
-      STR.bytesAppended = 0;
-      streamPump();
+    if (j === STR.cur) {
+      // 已到条目/字节上限，或没有可拼的字节
+      if (STR.started && STR.cur < n) STR.chunkFull = true;
+      return false;
+    }
+    for (var q = 0; q < idxs.length; q++) delete STR.bufs[idxs[q]];
+    STR.cur = j; STR.cursor = t; STR.blobBytes += bytes;
+    if (j >= STREAM_MAX_ITEMS && j < n) STR.chunkFull = true;
+    if (!parts.length) {
+      // 这一批全是抓不到的条目（按 0 时长跳过，不占时间轴）：继续往后拼
+      streamExtend();
+      return false;
+    }
+    var blob;
+    try {
+      blob = first ? new Blob(parts, { type: "audio/mpeg" })
+                   : new Blob([STR.blob].concat(parts), { type: "audio/mpeg" });
+    } catch (e) { streamFallback("blob:" + e); return false; }
+    var oldUrl = STR.url, url;
+    try { url = URL.createObjectURL(blob); } catch (e) { streamFallback("bloburl:" + e); return false; }
+    STR.blob = blob; STR.url = url;
+    if (oldUrl && oldUrl !== url) {
+      setTimeout(function () { try { URL.revokeObjectURL(oldUrl); } catch (e) { } }, 15000);
+    }
+    if (first) {
+      STR.started = true;
+      streamAttach(url, true);
+      if (P.playing) {
+        var it = P.list[STR.k0];
+        if (it) { highlight(it.uid); updateMediaMeta(it); }
+        updateProgress(); msState("playing");
+      }
     } else {
-      streamPump();
+      streamAttach(url, false);
     }
+    STR.nextExt = Math.min(512, STR.nextExt * 2);
+    return true;
+  }
+
+  // 把连续流 Blob 挂到常驻 <audio> 上：换源后恢复原播放位置并继续播；换源期间的 pause/ended 事件忽略
+  function streamAttach(url, first) {
+    var a = P.audio, gen = STR.gen, tok = ++STR.swapTok;
+    var ct = first ? 0 : (a.currentTime || 0);
+    STR.swapping = true;
+    P.seq++;
+    try { a._key = "__stream__"; a.src = url; } catch (e) { STR.swapping = false; streamFallback("src:" + e); return; }
+    var done = false;
+    function apply() {
+      if (done) return; done = true;
+      if (gen !== STR.gen || tok !== STR.swapTok) return;
+      if (!first) { try { a.currentTime = ct; } catch (e) { } }
+      STR.swapping = false;
+      if (P.playing) streamPlay();
+    }
+    a.addEventListener("loadedmetadata", apply, { once: true });
+    // 兜底：个别 WebView 换源后不派发 loadedmetadata —— 稍后放行，交给看门狗/播放事件
+    setTimeout(function () {
+      if (done || gen !== STR.gen || tok !== STR.swapTok) return;
+      if (first || a.readyState >= 1) apply();
+      else { STR.swapping = false; if (P.playing) streamPlay(); }
+    }, 1500);
   }
 
   function streamTimeToIndex(t) {
@@ -948,30 +999,32 @@
         if (nm === "NotAllowedError") { P.blocked = true; msState("paused"); scheduleResume(); return; }
         P.err++;
         if (P.err > 8) { failStop(); return; }
-        streamFallback();
+        streamFallback("play:" + nm + ":" + ((err && err.message) || ""));
       });
     }
   }
 
-  function streamFallback() {
+  function streamFallback(why) {
     var was = STR.on;
     STR.fallback = true;
+    STR.why = String(why || "");
     if (was) streamDestroy();
     P.blocked = false; P.err = 0; P.retryN = 0; clearRetry();
     if (P.playing) stepOld(); else updateProgress();
   }
 
+  // 只有「目标条目就是当前正在播/暂停的条目」时才直接复用现有音频位置；
+  // 其余（上一条/下一条/进度条跳转/换顺序）一律从目标条目重建连续流，保证精确从该条开头播
   function streamPlayIndex(gi) {
-    if (!STR.on || STR.list !== P.list) return false;
+    if (!STR.on || STR.list !== P.list || STR.swapping) return false;
     var j = gi - STR.k0;
-    if (j < 0 || j >= STR.n || j >= STR.cur) return false;
-    if (!(STR.t0[j] >= STR.removedTo - 0.05)) return false;
+    if (j < 0 || j >= STR.cur) return false;
     var a = P.audio, it = P.list[gi];
     if (!it) return false;
-    P.i = gi;
+    var cj = streamTimeToIndex(a.currentTime || 0);
+    if (cj !== gi) return false;
     clearTimeout(P.timer); P.timer = null;
     clearRetry(); P.blocked = false; P.err = 0; P.retryN = 0;
-    try { a.currentTime = STR.t0[j] + (STR.t1[j] > STR.t0[j] ? 0.01 : 0); } catch (e) { }
     try { a.muted = false; a.playbackRate = rate(); } catch (e) { }
     highlight(it.uid); updateProgress(); updateMediaMeta(it); msState("playing");
     if (P.playing) streamPlay();
@@ -979,8 +1032,13 @@
   }
 
   function streamEnded() {
-    if (!STR.on || STR.list !== P.list) return;
+    if (!STR.on || STR.list !== P.list || STR.swapping) return;
     var a = P.audio;
+    if (STR.cur < STR.n) {
+      // 当前 Blob 只含列表前一段（分块上限或抓取未跟上）：从下一段重建继续
+      startStream(STR.k0 + STR.cur);
+      return;
+    }
     if (loopOn()) {
       if (shuffleOn()) {
         shuffle(P.units); expand(); P.i = 0;
@@ -991,55 +1049,41 @@
       var it = P.list[0];
       if (it) { highlight(it.uid); updateProgress(); updateMediaMeta(it); }
       msState("playing");
-      try { a.currentTime = 0; } catch (e) { }
-      P.seq++;
-      streamPlay();
+      if (STR.k0 === 0) {
+        P.seq++;
+        try { a.currentTime = 0; } catch (e) { }
+        streamPlay();
+      } else startStream(0);
     } else stopPlay(true);
   }
 
   function startStream(startIdx) {
     var a = P.audio;
-    if (!MSE_OK || STR.fallback || !P.list.length) { stepOld(); return; }
+    if (!STREAM_OK || FORCE_OLD || STR.fallback || !P.list.length) { stepOld(); return; }
     streamDestroy();
     var list = P.list;
-    var gen = STR.gen;
-    var ms, url;
-    try {
-      ms = new MediaSource();
-      url = URL.createObjectURL(ms);
-    } catch (e) { streamFallback(); return; }
     var k0 = Math.max(0, Math.min(startIdx | 0, list.length - 1));
-    STR.on = true; STR.ms = ms; STR.url = url; STR.list = list; STR.k0 = k0;
+    STR.on = true; STR.list = list; STR.k0 = k0;
     STR.n = list.length - k0;
     STR.t0 = new Array(STR.n); STR.t1 = new Array(STR.n); STR.durEst = new Array(STR.n);
     STR.cur = 0; STR.cursor = 0; STR.fetchNext = 0; STR.fetching = 0;
-    STR.bufs = {}; STR.op = ""; STR.ended = false; STR.bytesAppended = 0;
-    STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0;
+    STR.bufs = {}; STR.op = ""; STR.opAt = 0; STR.opLen = 0; STR.opEnd = 0; STR.ended = false;
+    STR.bytesAppended = 0; STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0;
+    STR.blobBytes = 0; STR.nextExt = 8; STR.chunkFull = false; STR.started = false;
+    STR.swapping = false; STR.startTimer = 0; STR.why = "";
     STR.born = Date.now();
+    WD_STALL = 0;
     P.seq++;
     a._key = "__stream__";
     try { a.muted = false; a.playbackRate = rate(); } catch (e) { }
-    try { a.src = url; } catch (e) { streamFallback(); return; }
-    ms.addEventListener("sourceopen", function () {
-      if (gen !== STR.gen) return;
-      var sb;
-      try { sb = ms.addSourceBuffer("audio/mpeg"); }
-      catch (e) { streamFallback(); return; }
-      STR.sb = sb;
-      sb.addEventListener("updateend", function () { if (gen === STR.gen) onSbUpdateEnd(); });
-      sb.addEventListener("error", function () {
-        if (gen === STR.gen && P.playing) streamFallback();
-      });
-      streamPump();
-      streamPlay();
-    });
     if (P.playing) {
       var it = list[P.i] || list[k0];
       if (it) { highlight(it.uid); updateMediaMeta(it); }
       updateProgress();
       msState("playing");
-      streamPlay();
     }
+    // 先按目标预取；音频就绪后由 streamBuild 拼出首个 Blob 并起播
+    streamPump();
   }
 
   function rate() { return parseFloat(el("rateSel").value) || 1; }
@@ -1172,8 +1216,9 @@
         连续快速切节不会积压几十条无效请求。 */
   var ACACHE = {}, ACACHE_Q = [], ACACHE_N = 0, ACACHE_BYTES = 0, ACACHE_CLK = 0;
   var ACACHE_MAX = 600, ACACHE_MAX_BYTES = 16 * 1024 * 1024;
-  var WARM = {}, WARM_Q = [], WARM_RUN = 0, WARM_MAX = 5;
-  var WARM_GAP = 25, WARM_NEXT = 0, WARM_TICK = 0, WARM_GEN = 0, WARM_START = 0;
+  var WARM = {}, WARM_Q = [], WARM_RUN = 0, WARM_MAX = 8;
+  var WARM_GAP = 20, WARM_NEXT = 0, WARM_TICK = 0, WARM_GEN = 0, WARM_START = 0;
+  var FETCHING = {};   // 同一地址的在途请求只发一次：小节预热与连续流抓取共用
 
   function warmNow() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
   // 取可播放地址：命中音频缓存返回 Blob URL（零网络），未命中返回原地址并触发预热
@@ -1220,11 +1265,23 @@
     } catch (e) { }
   }
   function warmDone() { WARM_RUN--; pumpWarm(); }
-  function fetchAudio(src) {
-    fetch(src, { cache: "force-cache" }).then(function (r) {
+  // 同一 src 的在途 Blob 请求共享：预热队列与连续流抓取复用同一次网络请求，不重复下载
+  function fetchBlob(src) {
+    var p = FETCHING[src];
+    if (p) return p;
+    p = fetch(src, { cache: "force-cache" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.blob();
-    }).then(function (b) {
+    });
+    FETCHING[src] = p;
+    p.then(function (b) {
+      delete FETCHING[src];
+      try { putAudioBlob(src, b); } catch (e) { }
+    }, function () { delete FETCHING[src]; });
+    return p;
+  }
+  function fetchAudio(src) {
+    fetchBlob(src).then(function (b) {
       putAudioBlob(src, b);
       warmDone();
     }, function () {
@@ -1287,7 +1344,7 @@
 
   function step() {
     if (!P.playing) return;
-    if (MSE_OK && !STR.fallback) {
+    if (STREAM_OK && !FORCE_OLD && !STR.fallback) {
       if (STR.on && STR.list === P.list) { stepStream(); return; }
       startStream(P.i);
       return;
