@@ -216,10 +216,13 @@
   }
 
   /* ---------- 内容 ---------- */
+  var RENDER_TOK = 0;   // 快速连续切节时丢弃迟到的旧渲染回调（旧实现里慢返回的旧小节会覆盖新小节内容）
   function render() {
     var pm = curParte(), sm = curSec();
     if (!pm || !sm) return;
+    var tok = ++RENDER_TOK;
     loadParte(pm.gid, function (d) {
+      if (tok !== RENDER_TOK) return;
       if (!d) { content.innerHTML = '<div class="empty">加载失败</div>'; return; }
       var sec = null;
       for (var i = 0; i < d.secs.length; i++) if (d.secs[i].no === sm.no) sec = d.secs[i];
@@ -250,9 +253,11 @@
       content.innerHTML = h;
       window.scrollTo(0, 0);
       bindContent();
-      stopPlay();
+      // 全盘播放时在播放范围覆盖的小节内翻页不打断（范围=全书/本篇/本大类可边听边翻）；
+      // 超出范围（如范围=本节）或本来没在播则按原逻辑停止/复位
+      if (!playCoversCurrent()) stopPlay();
       renderToc();
-      // 预热本节音频（内部延迟 ~450ms 入队并按节取消，连续切节时不发无效请求）
+      // 预热本节音频（内部延迟 ~300ms 入队并按节取消，连续切节时不发无效请求）
       preloadSectionAudio(sec);
     });
   }
@@ -377,7 +382,12 @@
     if (db) db.onclick = function () {
       var k = curParte().gid + "-" + curSec().no;
       if (state.done[k]) delete state.done[k]; else state.done[k] = 1;
-      saveDone(); render();
+      saveDone();
+      // 只就地更新按钮与目录绿点/计数，不整页重渲染（旧实现会打断正在播放的音频并把页面滚回顶部）
+      var on = !!state.done[k];
+      db.classList.toggle("on", on);
+      db.textContent = on ? "✓ 已学完" : "标记学完";
+      renderToc();
     };
     content.querySelectorAll("[data-nav]").forEach(function (b) {
       b.onclick = function () { navigate(b.getAttribute("data-nav")); };
@@ -386,9 +396,10 @@
       b.onclick = function () {
         var kind = b.getAttribute("data-playblock");
         unlockAudio();
+        var cover = scopeCover();
         buildUnits("sec", function () {
           P.units = P.units.filter(function (u) { return u.kind === kind; });
-          P.dirty = true; expand(); doStart();
+          P.dirty = false; P.cover = cover; expand(); doStart();
         });
       };
     });
@@ -607,9 +618,14 @@
   var WD_STALL = 0;
   function watchdog() {
     if (!P.playing) { WD_STALL = 0; return; }
-    var a = P.audio, it = P.list[P.i];
-    if (!it || a._key !== it.src) return;
     if (P.timer) return;
+    var a = P.audio, it = P.list[P.i];
+    if (!it || a._key !== it.src) {
+      // 列表被重建/错位而播放器没同步（如改播放顺序、改范围）：主动对齐到当前条目，避免静默卡死
+      WD_STALL = 0;
+      if (P.list.length) step(); else stopPlay(true);
+      return;
+    }
     if (a.ended) { advance(); return; }
     if (a.paused) {
       if (!P.blocked) scheduleResume();
@@ -736,40 +752,99 @@
   }
 
   function preloadNext() {
-    // 连播时预取后续若干条，减少切换卡顿
-    for (var k = 1; k <= 3; k++) {
+    // 连播时预取后续若干条：命中内存缓存后切条零网络延迟
+    for (var k = 1; k <= 5; k++) {
       var nx = P.list[P.i + k];
       if (nx) warmAudio(nx.src);
     }
   }
 
-  /* 音频预热：用 fetch 把文件拉入浏览器 HTTP 缓存（带并发上限 WARM_MAX）。
-     不长期持有 <audio> 对象，避免一次性 new 上百个 media 元素占满 CDN 的 ~6 条并发连接、
-     把用户真正点击的播放请求堵在队列后面（表现为“不能即时播放”）。
-     点击发音时每次 new Audio(src)，文件已在 HTTP 缓存中，即时出声。
-     切节时：上一节尚未开始的预热任务会被取消（gen 标记），且每条之间留 WARM_GAP 间隔，
-     避免连续切节时积压的几十条预热请求抢占带宽/连接，拖慢切节与页面加载。 */
-  var WARM = {}, WARM_Q = [], WARM_RUN = 0, WARM_MAX = 3;
-  var WARM_GAP = 70, WARM_NEXT = 0, WARM_TICK = 0, WARM_GEN = 0, WARM_START = 0;
+  /* ---------- 音频缓存 + 预热 ----------
+     1) ACACHE：每段音频用 fetch 取回一次后转成 Blob URL 常驻内存（LRU，上限 600 条 / 16MB）。
+        全盘连播 / 点读 / 例句 / 学习模式一律优先用缓存里的 Blob URL，不再发第二次请求：
+        - 点击发音零等待，也不受静态资源缓存 10 分钟过期后需要回源校验（304 往返）的影响；
+        - 息屏 / 切后台时网络可能被系统限流，内存里的音频仍能连续播放。
+     2) 预热队列：并发 WARM_MAX 条、每条间隔 WARM_GAP；切节时丢弃上一节尚未开始的任务（gen 标记），
+        连续快速切节不会积压几十条无效请求。 */
+  var ACACHE = {}, ACACHE_Q = [], ACACHE_N = 0, ACACHE_BYTES = 0, ACACHE_CLK = 0;
+  var ACACHE_MAX = 600, ACACHE_MAX_BYTES = 16 * 1024 * 1024;
+  var WARM = {}, WARM_Q = [], WARM_RUN = 0, WARM_MAX = 5;
+  var WARM_GAP = 25, WARM_NEXT = 0, WARM_TICK = 0, WARM_GEN = 0, WARM_START = 0;
 
   function warmNow() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
+  // 取可播放地址：命中音频缓存返回 Blob URL（零网络），未命中返回原地址并触发预热
+  function audioSrc(src) {
+    if (!src) return src;
+    var e = ACACHE[src];
+    if (e) { e.at = ++ACACHE_CLK; return e.url; }
+    warmAudio(src);
+    return src;
+  }
+  function audioInUse(src) {
+    if (P.audio && P.audio._key === src) return true;
+    if (SAY && SAY.src === src) return true;
+    return false;
+  }
+  // 超限时按最久未使用淘汰（正在播放 / 正在点读的那条不淘汰），Blob URL 延迟 30 秒再回收
+  function evictAudio() {
+    if (ACACHE_N <= ACACHE_MAX && ACACHE_BYTES <= ACACHE_MAX_BYTES) return;
+    ACACHE_Q.sort(function (a, b) {
+      return ((ACACHE[a] && ACACHE[a].at) || 0) - ((ACACHE[b] && ACACHE[b].at) || 0);
+    });
+    var keep = [];
+    for (var i = 0; i < ACACHE_Q.length; i++) {
+      var src = ACACHE_Q[i], e = ACACHE[src];
+      if (!e) continue;
+      if ((ACACHE_N > ACACHE_MAX || ACACHE_BYTES > ACACHE_MAX_BYTES) && !audioInUse(src)) {
+        delete ACACHE[src]; delete WARM[src];
+        ACACHE_N--; ACACHE_BYTES -= e.size;
+        (function (u) { setTimeout(function () { try { URL.revokeObjectURL(u); } catch (x) { } }, 30000); })(e.url);
+        continue;
+      }
+      keep.push(src);
+    }
+    ACACHE_Q = keep;
+  }
+  function putAudioBlob(src, blob) {
+    if (!blob || blob.size < 64 || ACACHE[src]) return;
+    try {
+      var url = URL.createObjectURL(blob);
+      ACACHE[src] = { url: url, size: blob.size, at: ++ACACHE_CLK };
+      ACACHE_Q.push(src);
+      ACACHE_N++; ACACHE_BYTES += blob.size;
+      evictAudio();
+    } catch (e) { }
+  }
   function warmDone() { WARM_RUN--; pumpWarm(); }
+  function fetchAudio(src) {
+    fetch(src, { cache: "force-cache" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.blob();
+    }).then(function (b) {
+      putAudioBlob(src, b);
+      warmDone();
+    }, function () {
+      delete WARM[src];   // 失败不永久拉黑，之后可重试
+      warmDone();
+    });
+  }
   function pumpWarm() {
     var now = warmNow();
     while (WARM_RUN < WARM_MAX && WARM_Q.length && now >= WARM_NEXT) {
-      WARM_NEXT = now + WARM_GAP;
       var item = WARM_Q.shift();
+      if (ACACHE[item.src]) continue;
+      WARM_NEXT = now + WARM_GAP;
       WARM_RUN++;
-      fetch(item.src, { cache: "force-cache" }).then(warmDone, warmDone);
+      fetchAudio(item.src);
     }
     if (WARM_Q.length && WARM_RUN < WARM_MAX && !WARM_TICK) {
       WARM_TICK = setTimeout(function () { WARM_TICK = 0; pumpWarm(); },
-        Math.max(30, WARM_NEXT - now));
+        Math.max(15, WARM_NEXT - now));
     }
   }
-  // 立即入队并插到队首（播放预取 / 学习模式用，优先于小节的批量预热）
+  // 立即入队并插到队首（播放预取 / 点读 / 学习模式用，优先于小节的批量预热）
   function warmAudio(src) {
-    if (!src || WARM[src]) return;
+    if (!src || WARM[src] || ACACHE[src]) return;
     WARM[src] = true;
     WARM_Q.unshift({ src: src, gen: 0 });
     pumpWarm();
@@ -780,8 +855,8 @@
       if (WARM_Q[i].gen) { delete WARM[WARM_Q[i].src]; WARM_Q.splice(i, 1); }
     }
   }
-  // 进入某小节后预取该节全部音频（意/中/阴性形态），使点击发音即时响应。
-  // 延迟 450ms 才真正入队：连续快速切节时上一节的预热根本不会发出。
+  // 进入某小节后预取该节全部音频（意/中/阴性形态），使点击发音与连播即时零等待。
+  // 延迟 300ms 才真正入队：连续快速切节时上一节的预热根本不会发出。
   function preloadSectionAudio(sec) {
     if (!sec) return;
     WARM_GEN++;
@@ -800,10 +875,10 @@
         });
       });
       list.forEach(function (src) {
-        if (!WARM[src]) { WARM[src] = true; WARM_Q.push({ src: src, gen: gen }); }
+        if (!WARM[src] && !ACACHE[src]) { WARM[src] = true; WARM_Q.push({ src: src, gen: gen }); }
       });
       pumpWarm();
-    }, 450);
+    }, 300);
   }
 
   function step() {
@@ -826,7 +901,7 @@
     try { a.muted = false; } catch (e) { }
     // 始终复用同一个常驻 <audio>：换 src 触发加载，但命中的是已经 fetch 预热的 HTTP 缓存
     a._key = it.src;
-    try { a.src = it.src; } catch (e) { }
+    try { a.src = audioSrc(it.src); } catch (e) { }
     try { a.playbackRate = rate(); } catch (e) { }
     highlight(it.uid);
     updateProgress();
@@ -859,6 +934,7 @@
       return;
     }
     if (P.i >= P.list.length) P.i = 0;
+    sayStop();
     P.playing = true;
     P.err = 0; P.blocked = false; P.retryN = 0;
     clearRetry();
@@ -867,13 +943,26 @@
     step();
   }
 
+  // 当前选择的播放范围覆盖哪一块内容（用于判断翻小节时是否应继续播放）
+  function scopeCover() {
+    return { scope: el("scopeSel").value, g: state.g, gid: curParte().gid, sno: curSec().no };
+  }
+  function playCoversCurrent() {
+    if (!P.playing || !P.cover) return false;
+    var cv = P.cover;
+    if (cv.scope === "all") return true;
+    if (cv.scope === "grupo") return cv.g === state.g;
+    if (cv.scope === "parte") return cv.gid === curParte().gid;
+    return cv.gid === curParte().gid && cv.sno === curSec().no;
+  }
   function startPlay() {
     if (P.dirty || !P.list.length) {
       var sc = el("scopeSel").value;
+      var cover = scopeCover();
       el("plLabel").textContent = sc === "all" ? "正在准备全书播放…"
         : sc === "grupo" ? "正在准备本篇播放…"
         : sc === "parte" ? "正在准备本大类播放…" : "准备中…";
-      buildUnits(sc, function () { P.dirty = false; expand(); doStart(); });
+      buildUnits(sc, function () { P.dirty = false; P.cover = cover; expand(); doStart(); });
     } else doStart();
   }
 
@@ -890,10 +979,29 @@
 
   function stopPlay(finished) {
     pausePlay();
+    sayStop();
     P.i = 0; P.dirty = true; P.err = 0; P.retryN = 0;
     el("plBar").style.width = finished ? "100%" : "0%";
     el("plLabel").textContent = "未播放";
     clearHL();
+  }
+
+  // 暂停后继续：不从头重播当前条目，而是接着暂停处播（跳条/换范围/停止后仍从头开始）
+  function tryResumePaused() {
+    if (P.dirty || !P.list.length) return false;
+    var it = P.list[P.i], a = P.audio;
+    if (!it || a._key !== it.src) return false;
+    if (!a.paused || a.ended) return false;
+    if (!(a.currentTime > 0.05)) return false;
+    P.playing = true;
+    P.err = 0; P.retryN = 0; P.blocked = false;
+    clearRetry();
+    sayStop();
+    el("playBtn").classList.add("playing");
+    highlight(it.uid); updateProgress(); updateMediaMeta(it);
+    msState("playing");
+    resumeNow();
+    return true;
   }
 
   function togglePlay() {
@@ -902,6 +1010,7 @@
       if (P.blocked) { P.retryN = 0; P.blocked = false; resumeNow(); return; }
       pausePlay();
     } else {
+      if (P.unlocked && tryResumePaused()) return;
       unlockAudio();
       startPlay();
     }
@@ -909,8 +1018,9 @@
 
   function jumpUnit(delta) {
     if (!P.units.length || !P.list.length || P.dirty) {
+      var cover = scopeCover();
       buildUnits(el("scopeSel").value, function () {
-        P.dirty = false; expand(); jumpUnit(delta);
+        P.dirty = false; P.cover = cover; expand(); jumpUnit(delta);
       });
       return;
     }
@@ -929,32 +1039,77 @@
     else { highlight(target); updateProgress(); }
   }
 
-  function say(src, btn) {
-    // 每次新建 Audio：保证总是从头播放，避免复用已 ended 的缓存对象导致二次点击无声
-    var a = new Audio(src);
-    a.playbackRate = rate();
-    if (btn) {
-      btn.classList.add("on");
-      a.onended = a.onerror = function () { btn.classList.remove("on"); };
+  /* ---------- 手动点读：复用同一个播放器元素 ----------
+     旧实现每次点读都 new Audio()：连点两下会两路声音叠加；全盘播放时点读又会与播放器同时出声。
+     现在：同一时间只有一路点读（新点读会接管并停掉上一条）；点读时若全盘正在播放先暂停。 */
+  var SAY = { a: null, tok: 0, btn: null, src: "" };
+  function sayEl() {
+    if (!SAY.a) {
+      SAY.a = new Audio();
+      try { SAY.a.preload = "auto"; } catch (e) { }
     }
-    var pr = a.play();
-    if (pr && pr.catch) pr.catch(function () { if (btn) btn.classList.remove("on"); });
+    return SAY.a;
+  }
+  function sayBtnOn(btn) {
+    if (SAY.btn && SAY.btn !== btn) SAY.btn.classList.remove("on");
+    SAY.btn = btn || null;
+    if (btn) btn.classList.add("on");
+  }
+  function sayClear(tok) {
+    if (tok != null && tok !== SAY.tok) return;
+    SAY.src = "";
+    if (SAY.btn) { SAY.btn.classList.remove("on"); SAY.btn = null; }
+  }
+  function sayStop() {
+    SAY.tok++;
+    sayClear();
+    try { if (SAY.a) SAY.a.pause(); } catch (e) { }
+  }
+  function sayLoad(a, src) {
+    var u = audioSrc(src);
+    if (a._sayKey === src && a._sayUrl === u) { try { a.currentTime = 0; } catch (e) { } }
+    else { a._sayKey = src; a._sayUrl = u; a.src = u; }
+  }
+  function say(src, btn) {
+    if (!src) return;
+    if (P.playing) pausePlay();          // 避免与全盘播放两路声音重叠
+    var a = sayEl(), tok = ++SAY.tok;
+    sayBtnOn(btn);
+    SAY.src = src;
+    try { a.pause(); } catch (e) { }
+    a.onended = a.onerror = function () { sayClear(tok); };
+    try { a.playbackRate = rate(); } catch (e) { }
+    sayLoad(a, src);
+    var pr = null;
+    try { pr = a.play(); } catch (e) { }
+    if (pr && pr.catch) pr.catch(function () { sayClear(tok); });
   }
 
   /* 依次播放多段音频（用于阴阳两种形态连读） */
   function saySeq(srcs, btn) {
-    var i = 0, a = new Audio();
-    function fin() { if (btn) btn.classList.remove("on"); }
+    if (!srcs || !srcs.length) return;
+    if (P.playing) pausePlay();
+    var a = sayEl(), tok = ++SAY.tok, i = 0;
+    sayBtnOn(btn);
     function next() {
-      if (i >= srcs.length) { fin(); return; }
-      a.src = srcs[i++];
-      a.playbackRate = rate();
-      var pr = a.play();
-      if (pr && pr.catch) pr.catch(function () { next(); });
+      if (tok !== SAY.tok) return;
+      if (i >= srcs.length) { sayClear(tok); return; }
+      var s = srcs[i++], done = false;
+      function nxt() {
+        if (done || tok !== SAY.tok) return;
+        done = true;
+        a.onended = a.onerror = null;
+        next();
+      }
+      SAY.src = s;
+      try { a.pause(); } catch (e) { }
+      a.onended = nxt; a.onerror = nxt;
+      try { a.playbackRate = rate(); } catch (e) { }
+      sayLoad(a, s);
+      var pr = null;
+      try { pr = a.play(); } catch (e) { }
+      if (pr && pr.catch) pr.catch(nxt);
     }
-    a.onended = function () { next(); };
-    a.onerror = function () { next(); };
-    if (btn) btn.classList.add("on");
     next();
   }
 
@@ -973,44 +1128,69 @@
   });
 
   /* ---------- 搜索 ---------- */
-  var searchTimer = null;
+  var searchTimer = null, searchTok = 0, SINDEX = null;
+  // 搜索索引只构建一次：预先算好去重音小写串，避免每次按键对一万多条内容重复 normalize（输入不再卡顿）
+  function buildSearchIndex() {
+    SINDEX = [];
+    FLAT.forEach(function (f) {
+      var d = DATA[f.gid]; if (!d) return;
+      d.secs.forEach(function (s) {
+        function add(es, zh, pos) {
+          SINDEX.push({ es: es, zh: zh, pos: pos, ef: foldAcc(es), zf: foldAcc(zh), f: f, s: s, kind: "" });
+        }
+        s.w.forEach(function (x) { add(x[1], x[0], x[2]); });
+        s.e.forEach(function (x) { add(x[1], x[0], x[2]); });
+        s.s.forEach(function (x) { add(x[0], x[1], x[2]); });
+      });
+    });
+  }
   function doSearch(q) {
     q = (q || "").trim().toLowerCase();
+    // 防抖等待期间用户又改词/清空输入：丢弃这次过期查询，避免旧结果闪回
+    if (q !== (el("search").value || "").trim().toLowerCase()) return;
     var fq = foldAcc(q);
     var box = el("searchResults");
+    var tok = ++searchTok;
     if (!q) { box.classList.add("hidden"); content.classList.remove("hidden"); return; }
     loadAll(function () {
-      var res = [], seen = {};
+      if (tok !== searchTok) return;       // 期间又改了关键词或清空了搜索，丢弃过期结果
+      if (!SINDEX) buildSearchIndex();
+      var res = [], seen = {}, total = 0, i, x;
+      for (i = 0; i < SINDEX.length; i++) {
+        x = SINDEX[i];
+        if (x.ef.indexOf(fq) < 0 && x.zf.indexOf(fq) < 0) continue;
+        var k = x.es + "|" + x.zh;
+        if (seen[k]) continue; seen[k] = 1;
+        total++;
+        if (res.length < 300) res.push(x);
+      }
+      /* 全局全书：章节标题(sec.name)与分册标题(parte.name)也纳入搜索 */
       FLAT.forEach(function (f) {
         var d = DATA[f.gid]; if (!d) return;
         var parteName = f.name || "";
         var parte = META.grupos[f.g] && META.grupos[f.g].partes[f.p];
         var firstSecNo = parte && parte.secs[0] ? parte.secs[0].no : null;
+        if (parteName && firstSecNo != null && foldAcc(parteName).indexOf(fq) >= 0) {
+          var kp = "parte|" + f.gid;
+          if (!seen[kp]) {
+            seen[kp] = 1; total++;
+            if (res.length < 300) res.push({ es: parteName, zh: "", pos: "", f: f, s: d.secs[0] || { no: firstSecNo }, kind: "parte", sno: firstSecNo });
+          }
+        }
         d.secs.forEach(function (s) {
-          var push = function (es, zh, pos) {
-            var k = "t|" + es + "|" + zh;
-            if (seen[k]) return; seen[k] = 1;
-            if (foldAcc(es).indexOf(fq) >= 0 || foldAcc(zh).indexOf(fq) >= 0)
-              res.push({ es: es, zh: zh, pos: pos, f: f, s: s, kind: "" });
-          };
-          s.w.forEach(function (x) { push(x[1], x[0], x[2]); });
-          s.e.forEach(function (x) { push(x[1], x[0], x[2]); });
-          s.s.forEach(function (x) { push(x[0], x[1], x[2]); });
-          /* 全局全书：章节标题(sec.name)与分册标题(parte.name)也纳入搜索 */
           var secName = s.name || "";
           if (secName && foldAcc(secName).indexOf(fq) >= 0) {
             var ksec = "sec|" + f.gid + "|" + s.no;
-            if (!seen[ksec]) { seen[ksec] = 1; res.push({ es: secName, zh: "", pos: "", f: f, s: s, kind: "sec" }); }
-          }
-          if (parteName && foldAcc(parteName).indexOf(fq) >= 0 && firstSecNo != null) {
-            var kp = "parte|" + f.gid;
-            if (!seen[kp]) { seen[kp] = 1; res.push({ es: parteName, zh: "", pos: "", f: f, s: s, kind: "parte", sno: firstSecNo }); }
+            if (!seen[ksec]) {
+              seen[ksec] = 1; total++;
+              if (res.length < 300) res.push({ es: secName, zh: "", pos: "", f: f, s: s, kind: "sec" });
+            }
           }
         });
       });
-      var h = '<div class="sr-head">找到 ' + res.length + ' 条'
-        + (res.length > 300 ? "（仅显示前 300 条）" : "") + '</div>';
-      res.slice(0, 300).forEach(function (r) {
+      var h = '<div class="sr-head">找到 ' + total + ' 条'
+        + (total > 300 ? "（仅显示前 300 条）" : "") + '</div>';
+      res.forEach(function (r) {
         var gid = r.f.gid, sno = (r.kind === "parte" && r.sno != null) ? r.sno : r.s.no;
         var tag = r.kind === "sec" ? '<span class="sr-tag sr-tag-sec">章节</span>'
                 : r.kind === "parte" ? '<span class="sr-tag sr-tag-parte">分册</span>' : "";
@@ -1020,7 +1200,7 @@
           + (r.zh ? '<span class="sr-zh">' + esc(r.zh) + '</span>' : '')
           + '<span class="sr-pos">Parte ' + r.f.no + ' · ' + esc(r.f.name) + '</span></div>';
       });
-      if (!res.length) h += '<div class="empty">没有匹配的内容</div>';
+      if (!total) h += '<div class="empty">没有匹配的内容</div>';
       box.innerHTML = h;
       box.classList.remove("hidden");
       content.classList.add("hidden");
@@ -1118,18 +1298,41 @@
       }
       var si = e.target.closest(".sec-item");
       if (si) {
-        state.g = parseInt(si.getAttribute("data-g"), 10);
-        state.p = parseInt(si.getAttribute("data-p"), 10);
-        state.s = parseInt(si.getAttribute("data-s"), 10);
-        savePos(); render(); closeSide();
+        var tg = parseInt(si.getAttribute("data-g"), 10);
+        var tp = parseInt(si.getAttribute("data-p"), 10);
+        var ts = parseInt(si.getAttribute("data-s"), 10);
+        closeSide();
+        if (tg === state.g && tp === state.p && ts === state.s) return;   // 重复点当前小节不重渲染（不打断播放）
+        state.g = tg; state.p = tp; state.s = ts;
+        savePos(); render();
       }
     });
 
     el("playBtn").onclick = togglePlay;
     el("prevBtn").onclick = function () { jumpUnit(-1); };
     el("nextBtn").onclick = function () { jumpUnit(1); };
-    el("modeSel").onchange = function () { P.dirty = true; expand(); P.i = 0; updateProgress(); };
-    el("scopeSel").onchange = function () { P.dirty = true; pausePlay(); P.i = 0; updateProgress(); };
+    // 切换播放顺序：保留当前词条位置并立即按新顺序续播（旧实现只重建列表不通知播放器，播放会静默卡死）
+    el("modeSel").onchange = function () {
+      var curUid = P.list[P.i] ? P.list[P.i].uid : null, was = P.playing;
+      if (!P.units.length) { P.dirty = true; updateProgress(); return; }
+      expand();
+      if (curUid) {
+        for (var k = 0; k < P.list.length; k++) if (P.list[k].uid === curUid) { P.i = k; break; }
+      }
+      P.dirty = false;
+      if (was) {
+        clearTimeout(P.timer); P.timer = null;
+        clearRetry(); P.blocked = false; P.err = 0;
+        step();
+      } else updateProgress();
+    };
+    // 切换播放范围：播放中则按新范围立即继续播
+    el("scopeSel").onchange = function () {
+      var was = P.playing;
+      P.dirty = true; P.i = 0;
+      if (was) { pausePlay(); startPlay(); }
+      else updateProgress();
+    };
     el("shuffleChk").onchange = function () {
       var was = P.playing;
       P.dirty = true; P.i = 0;
@@ -1157,6 +1360,8 @@
       searchTimer = setTimeout(function () { doSearch(v); }, 220);
     });
     el("searchClear").onclick = function () {
+      clearTimeout(searchTimer);
+      searchTok++;
       el("search").value = "";
       el("searchResults").classList.add("hidden");
       content.classList.remove("hidden");
