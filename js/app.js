@@ -631,6 +631,7 @@
     });
     a.addEventListener("playing", function () {
       P.err = 0; P.retryN = 0; P.blocked = false; clearRetry();
+      if (STR.on && STR.swapping) STR.swapping = false;   // 新流已实际出声：换源完成，不再压制 pause/ended
       if (P.playing) { msState("playing"); if (STR.on) streamPump(); }
     });
     // 连续流：时间推进 → 同步当前条目（高亮/进度/锁屏信息）并继续补充缓冲
@@ -656,7 +657,14 @@
         if (STR.born && Date.now() - STR.born > 12000 && !STR.fetching && !STR.startTimer) streamFallback("start_timeout");
         return;
       }
-      if (STR.swapping) return;                     // 换源续播中，不误判
+      if (STR.swapping) {
+        // 换源续播中，不误判；但 loadedmetadata/定时器都失效时不能无限挂起
+        if (STR.swapAt && Date.now() - STR.swapAt > 5000) {
+          STR.swapping = false;
+          if (P.playing && sa.paused && !sa.ended) streamPlay();
+        }
+        return;
+      }
       if (sa.ended) { if (!P.blocked) streamEnded(); return; }
       if (sa.paused) { if (!P.blocked) scheduleResume(); return; }
       if (!pageHidden() && sa.readyState < 3) {
@@ -713,7 +721,7 @@
     op: "", opAt: 0, opLen: 0, opEnd: 0,
     ended: false, bytesAppended: 0, removedTo: 0, errConsec: 0,
     aheadTarget: 0, born: 0, gapCache: {}, why: "",
-    started: false, swapping: false, swapTok: 0, startTimer: 0,
+    started: false, swapping: false, swapTok: 0, swapAt: 0, startTimer: 0,
     chunkFull: false, nextExt: 8, blobBytes: 0
   };
   // 0.1 秒静音 MP3（24kHz / 48kbps / 单声道，7 帧 = 0.168s，纯 MP3 帧无 ID3），
@@ -786,7 +794,7 @@
     STR.cur = 0; STR.cursor = 0; STR.fetchNext = 0; STR.fetching = 0;
     STR.bufs = {}; STR.op = ""; STR.opAt = 0; STR.opLen = 0; STR.opEnd = 0; STR.ended = false;
     STR.bytesAppended = 0; STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0; STR.born = 0;
-    STR.started = false; STR.swapping = false; STR.chunkFull = false; STR.swapTok++;
+    STR.started = false; STR.swapping = false; STR.swapAt = 0; STR.chunkFull = false; STR.swapTok++;
     STR.blobBytes = 0; STR.nextExt = 8; STR.why = "";
     if (P.audio._key === "__stream__") P.audio._key = "";
     if (url) { setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e) { } }, 15000); }
@@ -863,6 +871,12 @@
       if (!ready) return;
       var allDone = STR.fetching === 0 && (STR.fetchNext >= STR.n || STR.fetchNext >= STREAM_MAX_ITEMS);
       if (ready < STREAM_INIT_ITEMS && !(allDone && ready >= 1)) return;
+      if (pageHidden()) {
+        // 后台/息屏后定时器会被系统冻结：就绪即同步拼出首个 Blob 起播，不等 60ms 节拍
+        clearTimeout(STR.startTimer); STR.startTimer = 0;
+        streamBuild(true);
+        return;
+      }
       if (!STR.startTimer) {
         // 稍等一个节拍，把同一轮返回的缓存音频一起并入首个 Blob（减少起播阶段换源）
         STR.startTimer = setTimeout(function () {
@@ -944,28 +958,38 @@
     return true;
   }
 
-  // 把连续流 Blob 挂到常驻 <audio> 上：换源后恢复原播放位置并继续播；换源期间的 pause/ended 事件忽略
+  // 把连续流 Blob 挂到常驻 <audio> 上：换源后恢复原播放位置并继续播；换源期间的 pause/ended 事件忽略。
+  // 不把「起播/恢复位置」押在 loadedmetadata 上：部分 WebView 在后台/息屏时不派发该事件、定时器也被冻结，
+  // 所以设完 src 同步写 currentTime（规范里 readyState=0 时写入的是“默认起播位置”）并立即 play()；
+  // loadedmetadata 到达后只做位置校正与解除 swapping 标记。
   function streamAttach(url, first) {
     var a = P.audio, gen = STR.gen, tok = ++STR.swapTok;
     var ct = first ? 0 : (a.currentTime || 0);
-    STR.swapping = true;
+    STR.swapping = true; STR.swapAt = Date.now();
     P.seq++;
     try { a._key = "__stream__"; a.src = url; } catch (e) { STR.swapping = false; streamFallback("src:" + e); return; }
+    if (!first && ct > 0) { try { a.currentTime = ct; } catch (e) { } }
+    if (P.playing) streamPlay();
     var done = false;
     function apply() {
       if (done) return; done = true;
       if (gen !== STR.gen || tok !== STR.swapTok) return;
-      if (!first) { try { a.currentTime = ct; } catch (e) { } }
+      if (!first) {
+        // 已经在播就只在位置明显偏离时校正，避免把正常推进的播放拉回去
+        var d = (a.currentTime || 0) - ct;
+        var bad = a.paused ? Math.abs(d) > 0.35 : (d < -0.5 || d > 3);
+        if (bad) { try { a.currentTime = ct; } catch (e) { } }
+      }
       STR.swapping = false;
       if (P.playing) streamPlay();
     }
     a.addEventListener("loadedmetadata", apply, { once: true });
-    // 兜底：个别 WebView 换源后不派发 loadedmetadata —— 稍后放行，交给看门狗/播放事件
+    // 兜底：个别 WebView 换源后不派发 loadedmetadata —— 短超时后放行，避免 swapping 标记长期挂起
     setTimeout(function () {
       if (done || gen !== STR.gen || tok !== STR.swapTok) return;
-      if (first || a.readyState >= 1) apply();
-      else { STR.swapping = false; if (P.playing) streamPlay(); }
-    }, 1500);
+      if (first || a.readyState >= 1 || !a.paused) apply();
+      else { done = true; STR.swapping = false; if (P.playing) streamPlay(); }
+    }, 800);
   }
 
   function streamTimeToIndex(t) {
@@ -1070,7 +1094,7 @@
     STR.bufs = {}; STR.op = ""; STR.opAt = 0; STR.opLen = 0; STR.opEnd = 0; STR.ended = false;
     STR.bytesAppended = 0; STR.removedTo = 0; STR.errConsec = 0; STR.aheadTarget = 0;
     STR.blobBytes = 0; STR.nextExt = 8; STR.chunkFull = false; STR.started = false;
-    STR.swapping = false; STR.startTimer = 0; STR.why = "";
+    STR.swapping = false; STR.swapAt = 0; STR.startTimer = 0; STR.why = "";
     STR.born = Date.now();
     WD_STALL = 0;
     P.seq++;
